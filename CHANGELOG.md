@@ -2,6 +2,34 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.32.0] — 2026-12-10
+
+### 新增(toolfail)：未施加类结果→模型观察生成面
+
+- NotApplied 三分类（审批拒绝/额度闸拒绝/资源竞争）+ 缺省文案表单源：
+  每条显式声明「副作用未施加」（防模型误读为已执行——措辞漂移即行为漂移）
+- Observation(kind) 词表外返回空串不猜措辞；AllNotApplied 排序枚举
+- 与 Remediation/Guidance 分工：那族答「失败了怎么办」，本族答「没做也
+  没失败，如实告诉模型」——同为面向模型生成判据，单源防措辞分叉
+- 文案逐字冻结测试（runtime 三处回填的兼容基线）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.45.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.44.1` | `v0.45.0` |
+| `github.com/oekit/pkg` | `v0.75.0` | `v0.76.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.31.0] — 2026-12-09
 
 ### 新增(sandbox)：承接出口策略声明面与兑现判据（EgressSpec / EgressStrength / EgressVerifier，Closes #233）
