@@ -24,10 +24,10 @@ import (
 
 // ── 冻结的历史 permgate 实现（迁移前的正则形态，仅作对拍基准） ──
 
-var historicalEvalDispatchRe = regexp.MustCompile("(?i)^eval\\s+(.+)$")
+var historicalEvalDispatchRe = regexp.MustCompile(`(?i)^eval\s+(.+)$`)
 
 var historicalShellDispatchRe = regexp.MustCompile(
-	"(?i)^((?:[\\w./-]+/)*)(?:sh|bash|zsh|dash|ksh)\\s+(?:-{1,2}[\\w-]+\\s+)*-{1,2}[a-z]{0,3}c[a-z]{0,3}\\s+(.+)$")
+	`(?i)^((?:[\w./-]+/)*)(?:sh|bash|zsh|dash|ksh)\s+(?:-{1,2}[\w-]+\s+)*-{1,2}[a-z]{0,3}c[a-z]{0,3}\s+(.+)$`)
 
 const historicalMaxDispatchDepth = 3
 
