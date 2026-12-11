@@ -70,6 +70,42 @@ func EscapeUntrusted(s string) string {
 	return b.String()
 }
 
+// EscapeUntrustedSingleLine 折叠单行 + 中和（提示词消毒习语单源，guardx#242）。
+//
+// # 为什么要有这个原语
+//
+// 「先折叠单行、再中和结构标记」是提示词消毒的固定习语，两步各治一种注入面：
+//
+//   - **折叠**消灭「顶格伪指令行」：不可信文本内嵌一个换行，渲染器侧就是另起
+//     一行、顶格、冒充一条指令。EscapeUntrusted 只中和**行首结构标记**
+//     （标题/引用/代码围栏/列表/水平线/表格行），纯文本的顶格行原样通过——
+//     「顶格伪指令行」不在它的覆盖面内（websearch 的 Snippet、skillkit 的
+//     Description 就是这么漏出去的）。
+//   - **中和**（EscapeUntrusted）消灭 markdown/HTML 结构标记：伪造标题、
+//     伪造表格、伪造代码段、伪造 HTML 注释边界。
+//
+// 该习语此前在族内手抄多处（toolgate/toolprior 的 sanitizePromptFragment、
+// tools/websearch 的 Title 折叠、skillkit/skill 的 Name/Title 折叠），每处
+// 各写一遍「Fields+Join 再 EscapeUntrusted」——第五个接入点漏抄折叠那一步，
+// 残余面就开在那儿。习语该单源。
+//
+// # 折叠口径
+//
+// 连续空白（含 \r \n \t 与 Unicode 空白）折成单个空格、首尾空白去掉
+// （strings.Fields + strings.Join 的等价形态）。折叠后文本里不再有换行 ⇒
+// 「顶格伪指令行」不再成立；HTML 注释与反引号仍照常中和。
+//
+// # 与 EscapeUntrusted 的关系
+//
+// 本函数 = 折叠 + EscapeUntrusted。对**已折叠**的输入两者输出逐字相同
+// （折叠是幂等的空操作）——既有调用点迁移过来不改字节。
+func EscapeUntrustedSingleLine(s string) string {
+	if s == "" {
+		return s
+	}
+	return EscapeUntrusted(strings.Join(strings.Fields(s), " "))
+}
+
 // isPipeTableLine 无前导 | 的 GFM 表格行判定（#67）：
 //   - 分隔行形态：只剩 | : - 空格（如 "--- | ---"、"---|---"、":-:|-:"）——
 //     GFM 表格必须有分隔行才成立，把它中和掉，伪造的表就立不起来；
