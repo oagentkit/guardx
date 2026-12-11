@@ -66,9 +66,13 @@
 // 命令运行期才展开，字面前缀核对不了它，宁可落 ask（hasCommandSubstitution）；
 // deny/ask 侧同面（#181）：替换体段**视为命中**——替换体不可字面核对而 deny
 // 是最后一道硬闸，yolo/白名单下 deny 失配即无确认放行（漏放方向），宁可误拦。
-// 派发器（#181）：`eval`、`sh|bash|zsh|dash|ksh -c` 形态的首操作数/-c 值是
+// 派发器（#181/#241）：`eval`、`sh|bash|zsh|dash|ksh -c` 形态的首操作数/-c 值是
 // 运行期真实执行的脚本，splitCommand 把它递归拆段并入（原段保留）——deny
 // 的「任一段命中」由此看见派发器内层，allow 的「每段命中」只更严。
+// 词法面单源是 UnwrapDispatch（#241）：此前本包与 tools/bashguard 各持一份
+// 实现且覆盖面漂移（前缀派发链与「选项间夹裸 operand」只在 bashguard 侧有）
+// ——漂的那份决定了门禁拦什么；现两处共用同一份。依赖方向使单源只能落在
+// 本仓：tools 反向依赖 guardx（tier 2 → tier 0），guardx 不得 import tools。
 // 重定向（#161）：段内含未加引号包裹的 `>` `<`（覆盖 `>>` `2>` `2>&1` `<<` 等）
 // 时该段 allow 恒失配——重定向目标路径不在任何规则的审视面内，
 // `git status > /etc/passwd` 不得搭 `git status:*` 的车放行；与替换体守门
@@ -685,141 +689,26 @@ func normalizeFieldName(s string) string {
 	return strings.ReplaceAll(strings.ToLower(s), "_", "")
 }
 
-// splitCommand 按 shell 复合命令操作符拆段（#62/#71/#129）：`;` `&`（含
-// `&&`——后台控制操作符，不带引号时真实 shell 在此分命令）`||` `|` 与换行；
-// 引号内（'…' / "…"，反斜杠转义）不拆；段首尾空白剥除、空段丢弃。
-// 无操作符时返回单段（首尾空白已剥）。不实现完整 shell 语法（命令替换、
-// heredoc 等真 AST 形态归 tools/bashguard）——本切分的目标是 fail-closed：
-// 让 allow 侧「每段都在名单里才放行」，操作符后的命令不得搭车；deny 侧
-// 「任一段命中即拦」，换行不再把 `rm\n-rf /` 藏过前缀规则。
+// splitCommand 按 shell 复合命令操作符拆段（#62/#71/#129）+ 派发器解包
+// （#181/#241）。**词法面单源是 UnwrapDispatch**（见 dispatch.go）：本函数
+// 是包内别名，不再自持一份拆段/解包实现——此前本包与 tools/bashguard 各持
+// 一份且覆盖面漂移（#241），漂的那份决定了门禁拦什么。
+//
+// 拆段口径：`;` `&`（含 `&&`——后台控制操作符，不带引号时真实 shell 在此分
+// 命令）`||` `|` 与换行；引号内（'…' / "…"，反斜杠转义）不拆；段首尾空白
+// 剥除、空段丢弃。无操作符时返回单段（首尾空白已剥）。不实现完整 shell
+// 语法（命令替换、heredoc 等真 AST 形态归 tools/bashguard）——本切分的
+// 目标是 fail-closed：让 allow 侧「每段都在名单里才放行」，操作符后的命令
+// 不得搭车；deny 侧「任一段命中即拦」，换行不再把 `rm\n-rf /` 藏过前缀规则。
+//
 // 派发器解包（#181）：`eval x`、`bash -c 'x'`（含 `-lc` 等含 c 的选项簇、
 // `/bin/bash` 路径形态）的脚本体递归拆段并入返回——内层命令运行期真实执行，
 // 必须成为独立的「一段」（deny 任一段命中才看得见它）。
+// #241 起覆盖面与 tools/bashguard 对齐：前缀派发链（env/sudo/nohup/setsid）
+// 与「选项间夹裸 operand」（`bash --rcfile x -c 'cmd'`）也解——deny 侧因此
+// 看得见内层危险段，allow 侧因此更严（多段须段段命中）。
 func splitCommand(cmd string) []string {
-	return splitCommandDepth(cmd, 0)
-}
-
-// maxDispatchDepth 派发器递归解包上限（防 `eval eval eval …` 病态嵌套；3 层
-// 远超真实命令形态）。到限后段保持原样——allow 侧恒失配语义不依赖解包。
-const maxDispatchDepth = 3
-
-// splitCommandDepth 带递归深度的拆段实现（见 splitCommand）。
-func splitCommandDepth(cmd string, depth int) []string {
-	var (
-		segs     []string
-		cur      strings.Builder
-		inSingle bool
-		inDouble bool
-	)
-	flush := func() {
-		if t := strings.TrimSpace(cur.String()); t != "" {
-			segs = append(segs, t)
-		}
-		cur.Reset()
-	}
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		switch {
-		case inSingle:
-			if c == '\'' {
-				inSingle = false
-			}
-			cur.WriteByte(c)
-		case inDouble:
-			switch c {
-			case '\\':
-				// 双引号内反斜杠转义下一字符（对分隔符判定只需吞掉它）
-				if i+1 < len(cmd) {
-					cur.WriteByte(c)
-					i++
-					cur.WriteByte(cmd[i])
-				} else {
-					cur.WriteByte(c)
-				}
-			case '"':
-				inDouble = false
-				cur.WriteByte(c)
-			default:
-				cur.WriteByte(c)
-			}
-		default:
-			switch c {
-			case '\\':
-				// 未加引号的 \x 视作字面 x（\; 不拆段）；原文保留，段内容与
-				// 输入逐字节一致（精确规则按可见命令文本书写）
-				cur.WriteByte(c)
-				if i+1 < len(cmd) {
-					i++
-					cur.WriteByte(cmd[i])
-				}
-			case '\'':
-				inSingle = true
-				cur.WriteByte(c)
-			case '"':
-				inDouble = true
-				cur.WriteByte(c)
-			case ';', '\n', '|', '&':
-				// `||` 与 `|` 同为分隔：相邻分隔产生的空段由 flush 丢弃。
-				// `&` 同为分隔（guardx#129）：POSIX shell 的后台控制操作符，
-				// 不带引号时真实 shell 恰恰在此分命令——`git status & rm -rf /`
-				// 的 rm 段不得搭 allow 的车、不得藏过 deny 前缀。「单个 & 是
-				// URL 常客」的理由只对带引号的 URL 成立（引号内本就不拆，
-				// inSingle/inDouble 已保护）。`&&` 的两个 & 各自触发一次
-				// flush，空段由 flush 丢弃，与旧的 && 特判等价。
-				flush()
-			default:
-				cur.WriteByte(c)
-			}
-		}
-	}
-	flush()
-	if depth >= maxDispatchDepth {
-		return segs
-	}
-	out := make([]string, 0, len(segs))
-	for _, seg := range segs {
-		out = append(out, seg)
-		out = append(out, unwrapDispatcher(seg, depth)...)
-	}
-	return out
-}
-
-// evalDispatchRe 段首 eval 派发器（#181）：首操作数是运行期真实执行的脚本。
-var evalDispatchRe = regexp.MustCompile(`(?i)^eval\s+(.+)$`)
-
-// shellDispatchRe shell 解释器派发器（#181）：`[path/]sh|bash|zsh|dash|ksh`
-// + 任意短/长选项簇 + 含 c 的选项（`-c`、`-lc` 等）——其后整段是运行期真实
-// 执行的脚本。选项簇含 c 的判定收窄到短横线后 ≤3 个字母包着 c：`--rcfile`/
-// `--config` 这类恰含 c 的长选项不得被当成派发标志（否则 -c 的真实脚本 operand
-// 被错当 rcfile 路径，内层脚本反而漏拆）。`bash --rcfile x -c 'cmd'`（选项间
-// 夹裸 operand）不在覆盖面——拆不动的形态 allow 侧恒失配兜底。
-var shellDispatchRe = regexp.MustCompile(`(?i)^((?:[\w./-]+/)*)(?:sh|bash|zsh|dash|ksh)\s+(?:-{1,2}[\w-]+\s+)*-{1,2}[a-z]{0,3}c[a-z]{0,3}\s+(.+)$`)
-
-// unwrapDispatcher 派发器解包（#181）：段首是 eval / shell -c 形态时，剥掉
-// 脚本体的对称引号后递归拆段返回；非派发器形态返回 nil（调用方保留原段）。
-// 原段保留 + 内层并入：deny/ask 是「任一段命中」，多段只多拦；allow 是
-// 「每段命中」，多段只更严——两个方向都取保守侧。
-func unwrapDispatcher(seg string, depth int) []string {
-	var inner string
-	if m := evalDispatchRe.FindStringSubmatch(seg); m != nil {
-		inner = m[1]
-	} else if m := shellDispatchRe.FindStringSubmatch(seg); m != nil {
-		inner = m[2]
-	} else {
-		return nil
-	}
-	if q := trimSymmetricQuotes(inner); q != "" {
-		inner = q
-	}
-	return splitCommandDepth(inner, depth+1)
-}
-
-// trimSymmetricQuotes 剥掉首尾成对的引号（派发器脚本体的 `'…'` / `"…"`）。
-func trimSymmetricQuotes(s string) string {
-	if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"')) {
-		return s[1 : len(s)-1]
-	}
-	return s
+	return UnwrapDispatch(cmd)
 }
 
 // matchRuleContent 内容模式匹配：空模式=全匹配（该工具全部调用）。
