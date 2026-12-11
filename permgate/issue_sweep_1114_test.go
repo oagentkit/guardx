@@ -82,8 +82,15 @@ func TestIssue181SplitCommandDispatchers(t *testing.T) {
 		t.Errorf("普通命令不得被解包改动: %v", got)
 	}
 	// 长选项恰含 c 的（--rcfile/--config）不当派发标志——脚本 operand 不得错拆。
-	if got := splitCommand("bash --rcfile f -c 'rm -rf /'"); len(got) != 1 {
-		t.Errorf("--rcfile 形态不在覆盖面，段保持原样: %v", got)
+	// #241：选项间夹裸 operand 的形态**进入**覆盖面（与 tools/bashguard 对齐）——
+	// --rcfile f 本身不是派发旗，但其后的 -c 是 ⇒ 内层脚本体成段。
+	got := splitCommand("bash --rcfile f -c 'rm -rf /'")
+	if len(got) != 2 || got[1] != "rm -rf /" {
+		t.Errorf("--rcfile 夹裸 operand 形态应解出内层脚本体: %v", got)
+	}
+	// 但只含 rcfile、没有 -c 的形态不得解包（bash --rcfile f 不是 -c 派发）。
+	if got := splitCommand("bash --rcfile f"); len(got) != 1 {
+		t.Errorf("无 -c 旗标的形态不得解包: %v", got)
 	}
 }
 

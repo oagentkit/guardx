@@ -73,6 +73,12 @@ github.com/oekit/pkg v0.59.0
   不执行命令。**不得改成 exec 执行后再判断**。
 - **`permgate`** —— 许可判定的默认值必须是**拒绝**，白名单显式开。
   新增能力时默认拒绝，不要用「未配置即放行」。
+  **派发器解包的词法面单源在本包**（`UnwrapDispatch`，#241）：`tools/bashguard`
+  是消费方，**不得另持一份实现**——两份实现必然漂，漂的那份决定门禁拦什么
+  （前缀派发链与「选项间夹裸 operand」曾只在 bashguard 侧有 ⇒ permgate 的
+  deny 看不见 `sudo bash -c 'rm -rf /'` 的内层段，allow 规则却按整段前缀
+  命中放行）。依赖方向使单源只能落在本仓：tools 反向依赖 guardx（tier 2 →
+  tier 0），guardx 不得 import tools。
 - **`rbac`** —— 角色能力矩阵机制（#175：只收机制，词表是宿主数据）。硬规则：
   - **fail-closed**：未声明的角色/能力词即无能力（`Can` 恒 false）；写面词表
     未声明 ⇒ 无法证明任何能力是读面 ⇒ 全角色推导为只读（写面全禁）——漏声明

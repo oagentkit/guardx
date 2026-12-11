@@ -40,7 +40,7 @@ github.com/oagentkit/guardx → fence injectband logredact egress egressproxy pe
 
 | 包 | 行数 | 职责 |
 |---|---|---|
-| `permgate` | ~500 | 能力门禁：`Capability` / `Rule` / `Ruleset` / `Decision`。判定链以 deny 优先于 approval，输出可审计的裁决结构 |
+| `permgate` | ~2900 | 能力门禁：`Capability` / `Rule` / `Ruleset` / `Decision`。判定链以 deny 优先于 approval，输出可审计的裁决结构。另有 **shell 派发器解包的词法面单源** `UnwrapDispatch`（复合操作符拆段 + `eval` / `sh|bash|zsh|dash|ksh -c` / `env`·`sudo`·`nohup`·`setsid` 前缀派发链解包）——`tools/bashguard` 改为消费方（#241，见下「派发器解包词法面单源」） |
 | `netguard` | ~1315 | 出站 URL 守卫（SSRF）加强面：**名字层先拒**（解析前按名拒——云元数据名 + 非公网命名空间后缀 `.internal`/`.local`/`.localdomain`/`.lan`）+ 解析后逐 IP 过 **`egress`**（IP 策略单源 egress，本包不私补网段表）+ 重定向逐跳重验 + `DialFunc` 落建连那一刻并**核对真实 RemoteAddr**（闭合 rebinding 窗口）+ 策略面**整份原子交换 + 代次可观测 + 变更订阅**（两次独立取会读到撕裂策略）。与 `egress` 分工：egress 判「这个 IP 能不能出」，本包判「这个名字能不能出 + 这份策略现在是不是同一份」；与 `oekit/pkg/urlguard` 的后缀**已知差异**由 `netguard/urlguard_equiv_test.go` 逐条钉住 |
 | `ticket` | ~444 | 一次性短时授权票据（准入凭据）：`Issue` 签发 / `Consume` **单次消费**（用过即焚，同 id 二次消费必然失败，不是「尽量不重复」）/ `TTL` 过期即失效（过期判定与消费判定**同一次原子操作**）/ 用途绑定（载荷语义归宿主解释）+ `Backend` 存储接缝（判定留本包、原子性与**时间权威**归存储——节点时钟不得参与过期判定）。机制与策略分离：本包不决定谁能签、能干什么、过期多久 |
 | `rbac` | ~470 | **角色能力矩阵机制**（机制 only，词表宿主注入）：`Matrix`（角色→能力集）+ `Can` 查表（矩阵外无能力，fail-closed）+ 只读档**由矩阵推导**（不硬编码角色名；写面词表未声明 ⇒ 全禁）+ `Snapshot` 授权面指纹（确定性序列化）+ `Lint`「矩阵不得装饰化」骨架（消费点回调宿主注入，未注入 = 逐词报疑点）。与 permgate 分工：permgate 裁「这次调用要不要人确认」（调用面），rbac 裁「这个角色有没有这个能力」（角色面） |
@@ -58,6 +58,23 @@ github.com/oagentkit/guardx → fence injectband logredact egress egressproxy pe
 >
 > `bashguard`（Shell 命令静态裁决）已迁至 `github.com/oagentkit/tools/bashguard`，
 > `audit`（审计留痕）已迁至 `github.com/oagentkit/obs/audit`。
+
+### 派发器解包词法面单源（#241）
+
+「shell 复合命令拆段 + 派发器解包」这段词法语义此前有两份实现：本仓 `permgate`
+一套（正则）、`tools/bashguard` 一套（词素）——两份漂成了两个覆盖面：前缀派发链
+（`env`/`sudo`/`nohup`/`setsid`）与「选项间夹裸 operand」（`bash --rcfile x -c 'cmd'`）
+只在 bashguard 侧有。
+
+后果是同一条 `sudo bash -c 'rm -rf /'`：内层 `rm` 段在 permgate 的段面不可见 ⇒
+deny 规则 `rm -rf:*` 落空，而 allow 规则 `sudo:*` 按整段前缀命中放行——**漂的那份
+决定了门禁拦什么**。
+
+「单源在 tools/bashguard」不可能成立：tools 反向依赖本仓（tier 2 → tier 0），本仓
+不得 import tools ⇒ 单源落在本仓 `permgate.UnwrapDispatch`，`tools/bashguard`
+改为消费方。两处段面对同一批命令给出同一批段；迁移前后的差异由
+`permgate/dispatch_test.go`（对拍历史 permgate 形态）与
+`tools/bashguard` 侧的对拍用例逐条钉住。
 
 ## 出站防护选型：guardx/egress vs oekit/pkg/urlguard
 
