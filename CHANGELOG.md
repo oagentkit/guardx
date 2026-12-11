@@ -2,7 +2,7 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
-## [v0.33.0] — 2026-12-11
+## [v0.33.0] — 2026-12-12
 
 ### 新增(permgate)：派发器解包词法面单源归位——permgate 承接 UnwrapDispatch，bashguard 改消费方（#241）
 
