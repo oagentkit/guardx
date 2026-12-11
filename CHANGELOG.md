@@ -2,6 +2,59 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.33.0] — 2026-12-11
+
+### 新增(permgate)：派发器解包词法面单源归位——permgate 承接 UnwrapDispatch，bashguard 改消费方（#241）
+
+此前「shell 复合命令拆段 + 派发器解包」有两份实现：guardx/permgate 自持一套
+正则实现，tools/bashguard 自持一套词素实现。两份漂成了两个覆盖面：前缀派发链
+（env / sudo / nohup / setsid）与「选项间夹裸 operand」（bash --rcfile x -c 'cmd'）
+只在 bashguard 侧有。
+后果是同一条 sudo bash -c 'rm -rf /'：内层 rm 段在 permgate 的段面不可见 ⇒
+deny 规则 rm-rf 前缀落空，而 allow 规则 sudo 前缀按整段前缀命中放行——漂的那份
+决定了门禁拦什么。
+「单源在 tools/bashguard」不可能成立：tools 反向依赖 guardx（tier 2 → tier 0），
+guardx 不得 import tools ⇒ 单源落在本仓。
+改动：
+- permgate/dispatch.go（新）：词法面单源 UnwrapDispatch + MaxDispatchDepth
+  （实现自 tools/bashguard 迁入，覆盖形态与判定语义逐字不变）。
+- permgate/permgate.go：splitCommand 改为委托 UnwrapDispatch；删掉本包自持的
+  evalDispatchRe / shellDispatchRe / unwrapDispatcher / trimSymmetricQuotes /
+  maxDispatchDepth 与重复的拆段实现；包文档记单源位置。
+- permgate/dispatch_test.go（新）：冻结的历史 permgate 形态作对拍基准——历史
+  认得的形态逐段不变；漂移面（夹裸 operand / 前缀派发链 / 前导赋值）逐条列明
+  差异；另钉两处语义修正（POSIX 的 -- 之后 -c 是脚本文件名不是派发旗；空脚本体
+  不并空段）。
+- permgate/issue_sweep_1114_test.go：--rcfile 夹裸 operand 的断言按 #241 更新
+  （该形态进入覆盖面），并补「无 -c 旗标不得解包」的反向断言。
+- README.md / AGENTS.md：记单源位置与漂移教训。
+行为影响（permgate 段面）：覆盖面变宽 ⇒ deny 侧看得见更多内层段（更拦），
+allow 侧要求更多段段命中（更严）。两个方向都取保守侧。
+Closes #241
+
+### 修复(permgate)：对拍基准的正则字面量改原始字符串（S1007）
+
+golangci-lint（staticcheck S1007）判定：regexp.MustCompile 的模式用双引号字面量
+需要二次转义，应改用原始字符串。本提交只改字面量形态，**正则语义逐字不变**
+（eval 那条与 shell 派发器那条的匹配语义不变），对拍结论不变。
+Refs #241
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.47.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.46.0` | `v0.47.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.32.1] — 2026-12-11
 
 ### 新增(fence,logredact)：消毒习语单源 + Masker 容量上限与重置出口（guardx#242 / #243）
