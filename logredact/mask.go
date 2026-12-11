@@ -20,6 +20,23 @@ import (
 // 删除后永不回填；Masker 只收低敏感拓扑标识，且回填只发生在展示面、不回灌二次
 // LLM 输入（防掩码词表被 prompt 注入探测绕过）。令牌用全角书名号+序号，难以仿造；
 // Restore 对未知令牌原样保留（不猜、不误回填）。
+//
+// # 生命周期：单报告原语（guardx#243）
+//
+// Masker 是**单报告生命周期**原语：令牌表（token→原文）与原文表（原文→token）
+// 随被掩文本增长，而原文因 Restore 回填义务**永久驻留**（掩了就得能填回去）。
+// 跨报告复用同一实例属**未定义行为**——长驻进程（守护/服务）复用它时，每次
+// 命中的唯一标识（IP/主机名）都进表，原文永不释放 ⇒ 内存随报告数线性增长。
+//
+// 两条正当用法（宿主自己选）：
+//
+//   - **每个报告新建一个 Masker**（推荐，与「单报告生命周期」同名）；或
+//   - **跨报告复用同一实例，但在报告之间调 Reset()**（唯一被支持的复用出口）。
+//
+// 容量上限（DefaultMaxEntries）兜的是**动态注册**那条路：超限的原文不入表、
+// 改用 overflowToken 掩码（原文不驻留 ⇒ 内存有界），代价是那一条不可 Restore
+// （OverflowCount 可观测）。显式注册（AddSecret）是宿主自己声明要掩的串，
+// 数量由宿主控制，不受该上限约束——宿主声明要掩的东西不能因满了就不掩。
 type Masker struct {
 	mu      sync.Mutex
 	next    int
@@ -32,12 +49,48 @@ type Masker struct {
 	// 子串的长 IP 时会把长 IP 掩成「残段+旧令牌」，破坏「同址恒同令牌」
 	// （guardx#100 自述不变量）与掩码形态（guardx#122）。
 	secrets map[string]bool
+	// maxEntries 动态注册的容量上限（≤0 = 不限，guardx#243）：超过上限的
+	// 原文不再入表，改用 overflowToken 掩码（原文不驻留 ⇒ 内存有界）。
+	maxEntries int
+	// overflow 溢出计数：因超出容量上限而未被登记的原文**出现次数**。
+	overflow int
 }
 
-// NewMasker 构造（零值不可用，一律经本构造）。
+// NewMasker 构造（零值不可用，一律经本构造）。动态注册容量上限取
+// DefaultMaxEntries。
 func NewMasker() *Masker {
-	return &Masker{tokens: map[string]string{}, origins: map[string]string{}, secrets: map[string]bool{}}
+	return NewMaskerWithLimit(DefaultMaxEntries)
 }
+
+// NewMaskerWithLimit 构造并指定动态注册的容量上限（maxEntries<=0 = 不限）。
+//
+// 上限只约束**动态注册**（IP 模式命中的原文，见 Masker 类型注释的「生命周期」
+// 一节）；显式注册（AddSecret）不受约束。
+func NewMaskerWithLimit(maxEntries int) *Masker {
+	return &Masker{
+		tokens:     map[string]string{},
+		origins:    map[string]string{},
+		secrets:    map[string]bool{},
+		maxEntries: maxEntries,
+	}
+}
+
+// DefaultMaxEntries 默认容量上限：**动态注册**（IP 模式命中）的原文条目数上限。
+//
+// ⭐ 为什么要有上限：动态注册面是「每次 Mask 命中的唯一标识都入表」，而原文因
+// Restore 回填义务永久驻留。长驻进程复用同一个实例 ⇒ 喂进来的不同标识线性累积
+// ⇒ 内存无界增长（guardx#243）。本包的立场与 ticket 一致：**满了就说满**，不
+// 默默淘汰——但脱敏面不能因满了就不脱（那等于把原文放出去），故超限的原文用
+// overflowToken 掩码：不入表、原文不驻留、内存有界，代价是那一条不可 Restore
+// （OverflowCount 暴露这个事实）。
+const DefaultMaxEntries = 1024
+
+// overflowToken 容量溢出令牌：超出容量上限的原文用它掩码。
+//
+// 刻意不复用 «Tn» 形态：Restore 只认 «T<数字>»（tokenRe），本令牌**故意**不
+// 匹配 ⇒ 展示面原样保留它（不会被回填成某个原文）——「不可回填」比「回填成
+// 另一个原文」便宜（错值比缺值更糟）。
+const overflowToken = "«TOVF»"
 
 // ipv4Re 低敏感默认模式：IPv4 地址（工具输出里最常见的拓扑标识）。
 var ipv4Re = regexp.MustCompile(`\b(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b`)
@@ -112,13 +165,25 @@ func (m *Masker) AddSecret(v string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.secrets[v] = true
-	return m.maskLocked(v)
+	return m.maskLocked(v, false)
 }
 
 // maskLocked 注册原文→令牌（去重；同原文恒同令牌）。须持锁调用。
-func (m *Masker) maskLocked(v string) string {
+//
+// dynamic=true 表示这次注册来自**模式命中**（IP 扫描面，guardx#243）——那条路上
+// 的条目数由不可信输入决定（长驻进程每次喂进新地址就多一条），故受 maxEntries
+// 容量上限约束：超限时**不入表**、改用 overflowToken 掩码（原文不驻留 ⇒ 内存
+// 有界；代价是这一条不可 Restore）。
+//
+// dynamic=false 表示显式注册（AddSecret，宿主自己声明的凭据/标识）——数量由
+// 宿主自己控制，不受上限约束：宿主声明要掩的串必须真的被掩掉，不能因满了就不掩。
+func (m *Masker) maskLocked(v string, dynamic bool) string {
 	if tok, ok := m.origins[v]; ok {
 		return tok
+	}
+	if dynamic && m.maxEntries > 0 && len(m.origins) >= m.maxEntries {
+		m.overflow++
+		return overflowToken
 	}
 	m.next++
 	tok := "«T" + strconv.Itoa(m.next) + "»"
@@ -156,6 +221,36 @@ func (m *Masker) Count() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.next
+}
+
+// Reset 清空令牌表与原文表（跨报告复用的唯一出口，guardx#243）。
+//
+// 用途：Masker 是**单报告生命周期**原语（见类型注释的「生命周期」一节），
+// 长驻进程要跨报告复用同一实例，必须在报告之间调它——否则每次报告命中的标识
+// 都留在表里，原文永久驻留，内存随报告数线性增长。
+//
+// ⚠️ **令牌序号不回收**：Reset 后新签发的令牌继续往上数（«T7»«T8»……），绝不
+// 从 «T1» 重新开始。回收会让 Reset 前签发的令牌与 Reset 后的撞号——旧文本里
+// 的 «T3» 会被回填成**另一个**原文（错值比不可回填更糟）。Reset 后旧令牌不再
+// 可回填（表已清空，Restore 原样保留它），这是刻意的保守方向。
+func (m *Masker) Reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tokens = map[string]string{}
+	m.origins = map[string]string{}
+	m.secrets = map[string]bool{}
+	m.overflow = 0
+}
+
+// OverflowCount 因超出容量上限而未被登记的原文**出现次数**（可观测面，
+// guardx#243）。
+//
+// >0 说明有原文是以 overflowToken 掩码的——那些条目**不可 Restore**（原文未
+// 入表，内存不增长）。宿主据此判断「该换新 Masker 或在报告之间 Reset 了」。
+func (m *Masker) OverflowCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.overflow
 }
 
 // MaskValue 递归掩码任意 JSON 形态值（结构化双视图，oagentkit/guardx#54）：
@@ -393,10 +488,10 @@ func (m *Masker) maskStringLocked(s string) string {
 				return match
 			}
 		}
-		return prefix + m.maskLocked(cand) + trailing
+		return prefix + m.maskLocked(cand, true) + trailing
 	})
 	return ipv4Re.ReplaceAllStringFunc(s, func(match string) string {
-		return m.maskLocked(match)
+		return m.maskLocked(match, true)
 	})
 }
 
