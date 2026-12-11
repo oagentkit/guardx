@@ -2,6 +2,49 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.32.1] — 2026-12-11
+
+### 新增(fence,logredact)：消毒习语单源 + Masker 容量上限与重置出口（guardx#242 / #243）
+
+- fence.EscapeUntrustedSingleLine（#242）：「先折叠单行、再中和结构标记」是提示词
+  消毒的固定习语，此前在族内手抄多处（toolgate/toolprior 的
+  sanitizePromptFragment、tools/websearch 的 Title 折叠、skillkit/skill 的
+  Name/Title 折叠），第五个接入点漏抄折叠那一步 —— 残余面就开在
+  websearch Snippet / skillkit Description（顶格伪指令行不在 EscapeUntrusted
+  的覆盖面内：它只中和行首结构标记，纯文本顶格行原样通过）。
+  本函数 = 折叠（strings.Fields+Join）+ EscapeUntrusted；对已折叠输入两者输出
+  逐字相同，既有调用点迁移不改字节。
+- logredact.Masker 容量上限与重置出口（#243）：Masker 是单报告生命周期原语，
+  令牌表与原文表随被掩文本增长，而原文因 Restore 回填义务永久驻留 —— 长驻
+  进程复用同一实例时，每次命中的唯一标识都进表，内存随报告数线性增长。
+  补三件：DefaultMaxEntries（动态注册容量上限，超限的原文不入表、改用
+  overflowToken 掩码 ⇒ 原文不驻留、内存有界，代价是该条不可 Restore，
+  OverflowCount 暴露这个事实）；Reset（跨报告复用的唯一出口，令牌序号不回收
+  —— 回收会让旧令牌撞号，旧文本里的 «T3» 被回填成另一个原文，错值比不可回填
+  更糟）；NewMaskerWithLimit。
+  显式注册（AddSecret）不受容量上限约束：宿主声明要掩的串不能因满了就不掩。
+用例：fence/issue242_test.go（折叠面 + 中和面两面判据 + 顶格行冻结断言）、
+logredact/issue243_test.go（容量上限 / 溢出计数 / Reset 后序号不回收）。
+Closes #242
+Closes #243
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.46.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.45.0` | `v0.46.0` |
+| `github.com/oekit/pkg` | `v0.76.0` | `v0.78.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.32.0] — 2026-12-10
 
 ### 新增(toolfail)：未施加类结果→模型观察生成面
