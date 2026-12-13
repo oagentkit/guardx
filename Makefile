@@ -27,15 +27,23 @@ fmt:
 vet:
 	go vet ./...
 
-## first-party-dep: 零第三方依赖硬规则检查（go list -m all 仅允许本模块 + github.com/oekit/* 白名单，对应 AGENTS.md）
+## first-party-dep: 零第三方依赖（直接 require + 编译闭包两层判，go list 失败即红）
 first-party-dep:
-	@bad=$$(GOWORK=off go list -m all | grep -v -e '^github.com/oagentkit/guardx$$' -e '^github.com/oekit/' || true); \
-	if [ -n "$$bad" ]; then \
-		echo "零第三方依赖硬规则被违反：go list -m all 出现白名单之外的模块："; \
-		echo "$$bad"; \
+	@allmods=$$(GOWORK=off go list -m -f '{{if not .Indirect}}{{.Path}}{{end}}' all) || { echo "first-party-dep: go list 失败——判据跑不起来不许报绿"; exit 1; }; \
+	direct=$$(printf '%s\n' "$$allmods" | grep -v -e '^$$' -e '^github.com/oagentkit/guardx$$' -e '^github.com/oekit/' || true); \
+	if [ -n "$$direct" ]; then \
+		echo "零第三方依赖硬规则被违反：go.mod 直接 require 出现白名单之外的模块："; \
+		echo "$$direct"; \
 		exit 1; \
 	fi; \
-	echo "first-party-dep: OK（仅本模块 + github.com/oekit/* 第一方基座，零第三方依赖）"
+	deps=$$(GOWORK=off go list -deps -f '{{with .Module}}{{.Path}}{{end}}' ./...) || { echo "first-party-dep: go list -deps 失败——判据跑不起来不许报绿"; exit 1; }; \
+	closure=$$(printf '%s\n' "$$deps" | grep -v -e '^$$' -e '^github.com/oagentkit/guardx$$' -e '^github.com/oekit/' | sort -u || true); \
+	if [ -n "$$closure" ]; then \
+		echo "零第三方依赖硬规则被违反：编译闭包出现白名单之外的模块（有包被真正编译进来）："; \
+		echo "$$closure"; \
+		exit 1; \
+	fi; \
+	echo "first-party-dep: OK（直接 require 与编译闭包均零第三方；第一方地板继承的纯图条目不计——见 AGENTS.md）"
 
 ## ci: 模拟 CI 流程（first-party-dep + fmt 检查 + vet + test-race），与共享 CI go-ci.yml 同口径
 ci:

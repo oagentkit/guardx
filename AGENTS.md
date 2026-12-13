@@ -7,7 +7,7 @@
 ## 本仓包含
 
 ```
-fence/  injectband/  logredact/  egress/  egressproxy/  netguard/  permgate/  rbac/  invoke/  ticket/  toolfail/  sandbox/  wire/
+fence/  injectband/  logredact/  egress/  egressproxy/  netguard/  permgate/  rbac/  invoke/  ticket/  toolfail/  sandbox/  wire/  backend/
 ```
 
 **本仓是 1 个 Go module、1 条版本线、零第三方依赖。**
@@ -25,16 +25,29 @@ fence/  injectband/  logredact/  egress/  egressproxy/  netguard/  permgate/  rb
 | `guardx/audit` | [`github.com/oagentkit/obs/audit`](https://github.com/oagentkit/obs) | 依赖 `oekit/logx`（审计日志门面）；obs 本就带 logx |
 | `guardx/bashguard` | [`github.com/oagentkit/tools/bashguard`](https://github.com/oagentkit/tools) | 依赖 `mvdan.cc/sh/v3`（真 shell AST 解析）；tools 是重仓 |
 
-迁出后主模块的 `go list -m all` **只剩三行** —— 自己 + 第一方基座（`pkg` 与
+迁出后主模块的**直接 require 只剩三行** —— 自己 + 第一方基座（`pkg` 与
 `concurrency`，后者为 wire 的 panic 收编单源 `async.GoSafe` 而入，2026-11-23）：
 
 ```
 github.com/oagentkit/guardx
-github.com/oekit/concurrency v0.40.0
-github.com/oekit/pkg v0.59.0
+github.com/oekit/concurrency
+github.com/oekit/pkg
 ```
 
-**这条就是门禁要守的东西**：第三方依赖**一条都不许有**。
+**这条就是门禁要守的东西**：第三方依赖**一条都不许有**——`make first-party-dep`
+按两层判（2026-12-13 修，此前判 `go list -m all` 全图）：
+
+1. **直接 require**（go.mod 里本仓自己点名的依赖）：只允许白名单；
+2. **编译闭包**（`go list -deps` 真正编译进来的包所属模块）：同样只允许白名单。
+
+**不判「纯模块图条目」**：第一方地板自己的依赖会经 `go list -m all` 出现在图里
+（实测 2026-12-13：`oekit/concurrency` 的 `ratelimit/token_bucket` 用
+`golang.org/x/time/rate` ⇒ 图里有 `x/time`，但本仓既没点名它、也没有包编译到它）
+——那是**地板的杠杆**，不是本仓的：本仓对它的处置只有「换掉第一方地板」，而地板
+必须跟最新（跑步机），换不掉。图判据在 concurrency 接入后（2026-11-23 起）既红
+而**无人跑**（共享 go-ci.yml 只有 Lint & Test，不含本目标）——**门禁红了没人跑
+= 没有门禁**，这正是它要防的失效形态。两层判据仍能拦下当年 audit/bashguard 那
+两类事故（都是直接 require 且进编译闭包），且不再被地板继承的图条目假红。
 
 > ⚠️ `github.com/oagentkit/guardx/audit` 与 `.../guardx/bashguard` 这两条 import 路径
 > 已**退役**（它们曾短暂以嵌套 module 形式存在，tag `audit/v0.1.0` / `bashguard/v0.1.0`
