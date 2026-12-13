@@ -2,6 +2,51 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.0] — 2026-12-13
+
+### 新增(backend)：新增任务式执行后端契约面——收编 goagent-kernel#658 的 backend 半件（guardx#254）
+
+- 733 行生产 + 5 个用例文件整体随迁(kernel 侧判据面未冻结,语义逐字不变)
+- Isolation 轴(none/process/container/VM)+ 能力自报(Capable 沉默按最弱)+
+  Registry 选择判据(无满足者拒/满足者取最弱/同档 ID 字典序)+
+  ExecPolicy 容器硬约束(零值即最严)+ Inline 进程内兜底后端
+- 零新依赖:prod 仅 guardx/sandbox + oekit/pkg/errors(均已在)
+- 文档语境改写:@@链接注记/「内核」叙事→本仓;kernel issue 号显式限定;
+  api-lifecycle 登记 Experimental since v0.34.0
+
+### 修复(build)：first-party-dep 改两层判据（直接 require + 编译闭包）+ go list 失败即红
+
+原判据 grep 'go list -m all' 全图,自 concurrency 接入(2026-11-23)起在 main 上
+既红——concurrency 的 ratelimit/token_bucket 真实 import golang.org/x/time/rate,
+图里必有 x/time,而本仓既没点名它也没有包编译到它(地板的杠杆,本仓无处置:
+地板必须跟最新)。共享 go-ci.yml 只有 Lint&Test 不含本目标 ⇒ 红了三周无人知
+——「门禁红了没人跑 = 没有门禁」,正是本门禁要防的失效形态。
+判据从「图」收到两层(AGENTS.md 同步改写):
+1. 直接 require(guardx 自己点名)只允许 guardx + oekit/*;
+2. 编译闭包(go list -deps 真正编译进来的包所属模块)同样只允许白名单。
+另修 fail-open:go list 报错时变量空 ⇒ 原判据与首版两层判都会报绿——
+现在 go list 失败即红(判据跑不起来不许报绿)。
+反向验证三层各打红:直接 require 第三方→红;间接 require+真实 import→
+闭包层红(direct 层绿,层间隔离);go.mod 坏版本→fail-closed 红;复原→绿。
+两层仍能拦下 audit/bashguard 那两类事故(都是直接 require 且进闭包)。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.51.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.48.0` | `v0.51.0` |
+| `github.com/oekit/pkg` | `v0.79.0` | `v0.82.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.33.1] — 2026-12-12
 
 - 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.49.0
