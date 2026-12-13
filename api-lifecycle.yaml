@@ -59,3 +59,7 @@ packages:
     level: Stable
     since: v0.30.0
     reason: 一次性短时授权票据（准入凭据）；代码级 Stable 标记既有（additive-only 承诺），沿用
+  - pkg: backend
+    level: Experimental
+    since: v0.34.0
+    reason: 任务式执行后端契约面（Isolation 轴 + 能力自报 + 登记簿选择判据）——自 goagent-kernel 上抛（guardx#254 / kernel#658，kernel 侧 v0.35.0 起 Experimental、判据面未冻结）；与本仓 sandbox.Level 的轴合并且同仓可做，Docker/K8s 接入形态随真实引擎磨合，初值如实记不承诺兼容
