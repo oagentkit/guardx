@@ -113,7 +113,14 @@ const credTokenPrefix = `(?:access|refresh|auth|api|session|bearer|id|client|dev
 // credentialKeyPart 凭证词键的完整匹配段（kv 规则共用，单捕获组 = 键名）：
 // 非 token 词走「复合前缀 + 凭证词 + 任意后续段」（guardx#132：凭证词可在
 // 键的任意段，不只末段），token 按 credTokenPrefix 注释的收窄口径单列一支。
-const credentialKeyPart = `((?:[A-Za-z0-9]*(?:[-_][A-Za-z0-9]*)*` + credentialSuffixGeneral + `(?:[-_][A-Za-z0-9]*)*)|(?:[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*[-_])?` + credTokenPrefix + `[_-]?tokens|[A-Za-z0-9]*(?:[-_][A-Za-z0-9]*)*token)`
+// 裸复数 tokens（审计 2026-12-24）：`\btokens` 词边界支——JSON 面
+// （jsonCredentialKeyRe 的 ^tokens$）与文本面（此处）两侧词表须一起改（#52
+// 约定），此前文本面漏改：整键就是 "tokens" 的键值对原文落盘。RE2 无
+// lookbehind，`\b` 恰好实现「裸键」语义：下划线是构词字符（prompt_tokens
+// 无词边界，#52 的计量键口径原样保住），连字符不是（my-tokens 一并命中——
+// over-mask 是安全方向的错，且连字符形态的计量键在主流 provider 词表里
+// 不存在）。
+const credentialKeyPart = `((?:[A-Za-z0-9]*(?:[-_][A-Za-z0-9]*)*` + credentialSuffixGeneral + `(?:[-_][A-Za-z0-9]*)*)|(?:[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*[-_])?` + credTokenPrefix + `[_-]?tokens|[A-Za-z0-9]*(?:[-_][A-Za-z0-9]*)*token|\btokens)`
 
 // bareValue 裸值形态：可选的 scheme 前缀（RFC 7235 方案词 + 空白）连同凭据体
 // 一起算作值——方案词锚定规则先行打码后留下 `key=Bearer ****`，kv 规则若只吃
