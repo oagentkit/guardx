@@ -2,6 +2,747 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.1] — 2026-12-24
+
+### 新增(sandbox)：FSFence 文件系统围栏原语——root containment+符号链接落地+cwd 语义（#117）
+
+「路径必须落在指定 root 内」此前归执行器三处有言、无人实现，下游各自手搓。
+FSFence 把手搓坑清单收成一份单源：
+- 文本层严格档（pathx.SanitizeRelStrict）：显式 ".." 段相对与绝对同规一律拒
+  ——Join 的文本抵消看不见符号链接，抵消根本没有机会发生
+- 符号链接落地：EvalSymlinks 之后才判包含（坑 5）；目标不存在的降级 =
+  解析已存在的最深祖先 + 文本拼回尾段，尾段组件逐个 Lstat、悬空软链拒判（坑 2）
+- root 构造期 EvalSymlinks 归一 + fail-fast（macOS /var → /private/var，坑 3）
+- cwd 语义：空与 "." 回退 root，相对 cwd 拼 root，落地后判包含（坑 4）
+- 与 permgate 的分工写进 doc：permgate 判「要不要放行」（纯函数），
+  FSFence 判「路径落在哪里」（文件系统访问）；permgate 两处「归执行器」注释
+  指向本单源
+- 新增导出：FSFence / NewFSFence / (*FSFence).Resolve / ResolveCwd / Root /
+  ErrFenceOutside / ErrFenceInvalid
+
+### 新增(permgate)：subjectKeys/工具名等价外置可配,deny 规则目标失配 fail-loud（#86）
+
+库层不再烘焙 ZCode 领域词汇（与 llm#67 同根因）：
+- Service.SubjectKeys：工具输入参与内容匹配的字段名清单可配，零值=内置
+  6 键（command/url/file_path/path/pattern/patch_text，向后兼容）；形态
+  特判（command 拆段、file_path/path Clean）跟随键名本身，自定义键单段
+  原样匹配。godoc 明示清单是 ZCode 惯例，其他字段命名的宿主必须配置。
+- Service.ToolEquivalence：工具名等价钩子，nil=DefaultToolEquivalence
+  （原判定链里写死的 Edit 规则→Write 特例提取为导出缺省实现，单向语义
+  不变）；钩子是替换不是叠加。
+- Service.OnConfigWarn：deny 内容规则在「输入是 map/struct 形态但提取不
+  出清单内任何 subject 字段」的调用上无法评估时回调告警（fail-loud，
+  deny 静默死字是最坏失效形态）；默认 no-op；allow/ask 失配落 ask 兜底
+  本就保守不告警，字符串/nil 输入未携带字段化内容亦不告警。
+- 三个可配置面均在 snapshot 锁内解析零值，Check 路径零分叉；并发契约
+  不变（装配期字段/Update 换新值）。
+测试：自定义清单生效与内置键语义保留、零值=显式 6 键逐字一致、等价钩
+子生效/nil 缺省/替换语义、失配告警正反例与三段 deny 入口，全部表驱动。
+
+### 修复(logredact)：文本面裸 tokens 键 + 宿主 kebab 词元分隔弹性（审计两项）
+
+* fix(logredact): 文本面裸 tokens 键 + 宿主 kebab 词元分隔弹性（审计 2026-12-24 两项）
+1. credentialKeyPart 增 \\btokens 词边界支：JSON 面 ^tokens$ 与文本面词表
+   须一起改（#52 约定），此前文本面漏改——整键 "tokens" 的 kv 对原文落盘。
+   RE2 无 lookbehind，\\b 恰好实现裸键语义：下划线是构词字符（prompt_tokens
+   等计量键 #52 口径原样保住），连字符不是（my-tokens 一并命中，over-mask
+   是安全方向的错）。
+2. hostSegmentRe 分隔符 replacer 补 "-"→[_-] 分支：QuoteMeta 不转义 -
+   （specialBytes 只含 \\.+*?()|[]{}^$），此前盯 \\- 的分支是死代码——kebab
+   词元（access-token）对 snake 键（access_token）整类失配，宿主按自家
+   kebab 键书写的词表漏掩（漏脱敏方向）。
+* style: gofmt
+
+### 修复(logredact)：reflect.Ptr → reflect.Pointer——go 1.26 工具链 govet inline 检查（弃用别名）
+
+- 9ab0d7b
+
+### 修复(go.sum)：补 oekit/pkg v0.45.0 模块哈希——tidy 口径对齐
+
+- 519dcec
+
+### 修复(egress,egressproxy,sandbox)：errors.Errorf → fmt.Errorf——适配 oekit/pkg v0.45.0 删除 Errorf 的 BREAKING
+
+oekit/pkg v0.45.0 以「零引用」为由删除 errors.Errorf（pkg#378），但审计漏了
+跨 org 消费方：guardx 的 egress/egressproxy/sandbox 共 15 处非测试用点。
+guardx 自身地板 pkg v0.44.0 时 CI 绿（潜伏不兼容），agentkit 抬地板到
+v0.45.0 时构建检查炸出。
+15 处用点全部无 %w（纯格式化），errors.Errorf 渲染语义与 fmt.Errorf 一致
+（v0.44.0 format.go 文档自证），替换严格等价；errors.Wrap/New/As 保留继续
+使用 pkg/errors。go.mod 地板抬至 v0.45.0。
+
+### 修复(invoke)：Record 增加投递状态轴 not_sent/maybe_sent——跑没跑之外的第三问（#134）
+
+动作层词汇已齐两问：Allowed（门放没放）与 Acted（事做没做），WouldExecute
+补了演练。命令类工具还有第三问：命令到底发出去没有——
+- DeliveryNotSent（not_sent）：请求没离开本进程 ⇒ 重试安全；
+- DeliveryMaybeSent（maybe_sent）：可能已在远端跑 ⇒ 永不重放；
+- 空：没人说——不得读作「没送到」（缺位 ≠ not_sent）。
+实现：
+- 新增 Delivery 类型（not_sent/maybe_sent 两格枚举）与 Record.DeliveryOf
+  （nil 安全访问器，返回三格：两枚举或空）；
+- Outcome 增加独立字段 Delivery，只能由执行体声明（Result.Outcome 原样
+  抄进 Record.Outcome，错误路径不丢——复用既有通路，跑没跑两态照旧）；
+- 与 Allowed/Acted 互不推导：门禁拦下（Allowed=false）与未声明的留痕
+  该列同为空；拒绝/演练路径的投递声明原样保留；
+- godoc 明确「缺位 ≠ not_sent」与「审计当独立一列」；重试策略不做
+  （边界声明：guardx 只负责把说了的如实带进留痕）。
+测试：先写失败测试复现 Record 缺第三问的形态（编译期红），再补实现。
+六条用例钉住：字符串拼写（审计按列过滤的线上契约）、错误路径带 Delivery
+进留痕、not_sent 进留痕、缺位为空且不等于两枚举、nil 安全且门禁拦下不
+推导 not_sent、与 Acted/DryRun/Refused 互不覆盖。
+
+### 修复(permgate)：拆段 switch 改 tagged 形态——staticcheck QF1002（lint 门禁红）
+
+- 29221f7
+
+### 修复(logredact)：IPv6 左边界放行冒号——host:地址 形态不再漏掩（#133）
+
+ipv6Re 左边界类此前排除冒号：日志里「标签：地址」的高频写法
+（host:fe80::1、node:2001:db8::5）匹配不上，地址原文直通 LLM 输入；
+同一地址两种写法还拿两个不同令牌，「同址恒同令牌」在掩码视图里失真。
+候选本就有 net.ParseIP 精确验证兜底（时刻/MAC/std::cafe 判负原样保留），
+边界排除冒号防不了任何真负例，只丢了这一类覆盖。
+修法：边界类放开冒号；冒号身兼两职（标签边界 / ::1 的候选首字符）的
+歧义由替换回调剥首冒号重验化解——整段判不过、剥掉首个冒号判得过即是
+标签边界；真负例剥后仍判不过，原样保留。ParseIP 精确闸门不变。
+Closes oagentkit/guardx#133
+
+### 修复(egressproxy)：明文转发拒绝非 http scheme——https 降级路径封死（#131）
+
+serveForward 此前无条件覆盖 out.URL.Scheme = "http"：客户端按 RFC 7230
+绝对形态发 GET https://host/... HTTP/1.1 时，代理按明文把整条请求
+（请求行 + 全部头，含 Authorization/Cookie）发往 https 端口。对端是 TLS
+故握手必败（客户端拿 502），看似无害，但明文字节已经上线——放行名单内
+的任何链路观测者都读得到。既不是 CONNECT 路径也不在 DNS 围栏射程内，
+包文档的边界声明也没覆盖这一形态。
+修法：serveForward 头部 scheme 准入——声明了非 http scheme 的请求一律
+400 拒绝（提示改走 CONNECT 隧道），不可静默改写 scheme；origin-form
+（空 scheme）不受影响，明文代理主通道不变。
+Closes oagentkit/guardx#131
+
+### 修复(logredact)：凭证词表放开任意段锚定——password_hash 类键整值打码（#132）
+
+词表此前要求凭证词是键名最后一个段：password_hash（bcrypt 摘要，
+Laravel/Django/DRF 生态标配字段）、api_key_prefix、password_salt 这类
+「凭证词在中间」的键全部判负——结构化面不整值打码，文本面 kv 规则因
+password 后跟 _ 而非 [=:] 也不命中，值过形状规则后原文保留。
+修法：两处词表（文本 kv credentialKeyPart / JSON 键 jsonCredentialKeyRe）
+同改——凭证词作为 [-_] 分隔的完整段出现在键的任意位置即命中（后面允许
+接 [-_] 分隔的任意后续段）。后续段要求分隔边界：author / passwordless
+这类凭证词后直连字母的普通词不误伤。#52 契约不动：token 词仍只锚键尾
+（token_expiry 计量键保留），复数 tokens 计量收窄照旧单列。
+Closes oagentkit/guardx#132
+
+### 修复(logredact)：struct 下探读 json tag——凭证键与载荷白名单同 map 口径（#130）
+
+walkReflectStruct 的键名判定此前一律用 Go 字段名（大小写敏感、不读
+json tag）：同一份数据走 map[string]any（键 api_key）命中词表整值打码，
+走 struct（字段 APIKeyField、tag api_key）词表判负、值落到字符串叶子
+过形状规则——普通口令形状无规则可命中，原文落库。Go 惯例禁止字段名
+带下划线，凭证键只能活在 tag 里。
+修法：jsonFieldName 取 json tag 首段为键名（- 或缺失回落字段名，
+回落保证值仍被下探、不因 tag 整字段跳过），与 permgate structFieldString
+的 tag 读取同口径；载荷字段白名单、凭证词表、ValueOptions.IsCredentialKey
+回调统一用这个键名（回调收到 JSON 名，调用方可按 JSON 名补救）。
+Closes oagentkit/guardx#130
+
+### 修复(permgate)：splitCommand 拆单个 &——allow 搭车/deny 藏段路径封死（#129）
+
+POSIX shell 的 & 是后台控制操作符，不带引号时真实 shell 在此分命令；
+此前只拆 &&，单个 & 落 default 分支当普通字符：
+- allow 侧「每段命中」失效——git status & rm -rf / 整段成一段、段首
+  命中白名单即整段放行（rm -rf / 搭车）；
+- deny 侧「任一段命中」失效——危险段藏在段中，前缀规则够不着（yolo 直通）。
+修法：& 与 | 同等入操作符清单（引号内仍受 inSingle/inDouble 保护，
+带引号 URL 不受影响）；&& 的两个 & 各自 flush，空段丢弃，与旧特判等价。
+不带引号的 URL 查询串同理拆段——与真实 shell 语义对齐，量词取
+fail-closed 侧（全段命中才放行）。
+Closes oagentkit/guardx#129
+
+### 修复(egressproxy)：字面量路径与 pinnedDial 三方统一 Unmap，mapped IPv6 字面量恢复可拨（#123）
+
+- bededa4
+
+### 修复(logredact)：Masker 精确盲替换只处理 AddSecret 显式串，动态注册 IP 不再毁长 IP 子串（#122）
+
+- 516a6b9
+
+### 修复(logredact)：截断兜底规则改 (?m) 行尾锚，逐行截断日志凭据不再泄漏（#121）
+
+- 76e8477
+
+### 修复(egress)：补齐 ::/96 与 fec0::/10 禁止段；与 urlguard 等价性语料钉住+选型对照矩阵（#118）
+
+与 oekit/pkg/urlguard 双实现的判定表双维护是安全分叉风险：一次补丁只落
+一边，另一边的消费方就静默留着洞（本仓 #2 与下游 pigeonbox 双口径是实证）。
+本次落法（不合并实现，理由见 PR 正文）：
+- 等价性语料测试（egress/urlguard_equiv_test.go）：同一批 URL 语料跑
+  egress.Check 与 urlguard.CheckURL，结论必须一致；不一致条目要么修、
+  要么进「已知差异」表（diffWhy 凭据）——任一侧段表漂移 CI 即红
+- 语料比对发现的两处既有分叉在 egress 侧补齐：ipv6SpecialUse 增
+  ::/96（IPv4-compatible，::127.0.0.1 即回环的 v6 写法——4in6 同族逃逸
+  路径此前漏挡）与 fec0::/10（site-local，RFC 3879 已废弃但企业网历史在用）
+- 已知差异表：约定域名后缀（.internal/.local/.localdomain）与非 ASCII
+  host 的字面量层结论不同——egress 域名不解析是明示边界，解析层兜底
+- 选型定位：egress 包 doc 与 README 各加「谁该选哪套」+ 能力对照矩阵
+  （精确 host 钉版 / 拨号层守卫 / 解析层判定 / 重定向守卫逐条标注）
+
+### 修复(logredact)：载荷裁剪支持截断形态（无闭合引号）并落告警信号（#120）
+
+字段正则原要求值的**首尾引号都闭合**——日志落盘前的截断（按字节上限裁、
+按行切分多行 JSON、maxMessageLen）几乎必然把字符串字面量切在半途：正则
+零命中，既不打码也不告警，载荷残片原文全量落盘。而越长的载荷越容易被
+截断，缺口方向正好落在最需要保护的一侧。修法：
+- payloadFieldRe 加「到串尾」兜底分支：闭合走现有路径；未闭合时把冒号后
+  的剩余整段替换成**截断形态**标记 "<N bytes scrubbed, truncated>"——
+  长度取剩余字节数（精度不重要，不落原文才是契约）
+- 截断标记与闭合标记刻意不同字：这就是告警信号——新增
+  HasTruncatedPayloadMarker 收成单一判定点，告警侧别手写字符串匹配
+- 兜住「恰好切在反斜杠后」的形态（孤立反斜杠构不成转义对但同样是残片）
+- 幂等保持：截断标记落成闭合字符串后第二遍原样保留（payloadMarkerRe
+  扩展覆盖两形态）
+- 回归：截断半途/跨行 \\n 转义/多字节字符切半/反斜杠后截断/幂等/
+  Redactor 高频路径/白名单外字段不殃及/标记穿过内建形状规则/闭合形态
+  不触发告警（对照）
+
+### 修复(egressproxy)：黑名单模式下 IP 字面量不再借通配命中豁免 IP 围栏（#119）
+
+PermitResolving 的 IP 字面量提前返回不看命中来源：AllowHosts=["*"] 时
+matchAny 命中一切 ⇒ 任何字面量（169.254.169.254 / 127.0.0.1 / ::1）都不过
+IP 围栏，而同一地址写成域名会被 DNS 围栏拒——#96 不允许的「换个写法结论
+相反」形态。修法：
+- IP 字面量只有**逐字**命中名单才享「显式意图」豁免（新增 matchExact，
+  归一后全等比较）；通配命中（"*" / "*.x"）落到 egress.CheckHostResolving
+  同一套 IP 围栏（字面量分支无解析步骤，返回已检地址供拨号钉住）
+- 字面量判定不是解析判定，不被 SkipDNSCheck 豁免；exotic IPv4 词法形态
+  （0177.0.0.1 一类）在 SkipDNSCheck=true 时照常拒绝——与判定顺序文档的
+  「词法层直接拒绝」对齐（此前 SkipDNSCheck 把这道词法闸也跳过了）
+- Policy.AllowHosts / SkipDNSCheck 的 doc 同步收敛豁免语义
+- 回归：黑名单拒内网/元数据/回环/CGNAT/ULA 字面量、公网照常放行、
+  逐字条目保显式意图、SkipDNSCheck 不豁免字面量与 exotic、域名条目走
+  DNS 围栏语义不变
+
+### 修复(wire,logredact,egressproxy)：审计五连修 #102/#101/#100/#99/#96
+
+- wire #102：ctx 到期分支在无可关连接时不再等读/写 goroutine 退出——
+  同步管道的阻塞读写只有对端或 Close 能解除，等待会把 godoc 承诺
+  「必然返回」的 ctx 路径重新挂死（#79 修回的残留）。goroutine 留守至
+  连接自然断开（文档化的既有限制），Start/AwaitStart 必然返回。
+- logredact #101：MaskValue/UnmaskValue 反射下探类型化容器
+  （map[string]string / []string / struct / 指针），与 #63/#76 给
+  RedactValue 的 redactReflect 同源同界（json.Number 特赦、[]byte 豁免、
+  未导出字段保留、副本不污染、深度上限防环）——类型化容器此前落
+  default 原样返回，零令牌零报错的静默漏掩。
+- logredact #100：Masker 默认模式补 IPv6（完整/缩写/括号/zone/
+  v4 映射/NAT64 形态，同 «Tn» 令牌空间、同址恒同令牌）。宽松捕获候选 +
+  net.ParseIP 精确验证两段式：RE2 无环视、alternation 最左优先会留
+  短匹配缝；时间/MAC/作用域符等候选 ParseIP 判负原样保留。
+- egressproxy #99：CONNECT hijack 后先排空 bufrw.Reader 里已缓冲的
+  字节再 pump——客户端在同一 TCP 段里 pipeline 的早期数据（如紧随
+  CONNECT 的 TLS ClientHello）此前被静默吞掉，隧道停摆。
+- egressproxy #96：Permit/PermitResolving 对域名先解析、全部解析结果
+  逐个过 egress 同一套 IP 围栏（私网/链路本地/云元数据 fail-closed），
+  返回已检地址；两条转发路径按已检地址字面量拨号 + Control 复核钉住，
+  闭合 check/use TOCTOU。SkipDNSCheck 是显式轻量档，缺省解析+fail-closed。
+
+### 修复(egress)：lint 修复——清零废弃拨号字段的 SA1019 注释与测试无效赋值
+
+- 43a12a4
+
+### 修复(invoke)：Allowed 语义按到达执行体置位并对齐 Acted 兜底（#73）
+
+根因：Record.Allowed 注释声明「是否真的到达了执行体」，但只在 handler
+成功返回时才置 true——「已到达执行体但出错」（最典型：命令已投递、回包
+失败）留痕呈 Allowed=false + Err=执行错误，审计读者会得出「门禁拦下了它」，
+而事实上工具已经跑过；叠加 Acted() 的 nil-Outcome 兜底（Err!=nil ⇒ 没动），
+一次动了手的调用被系统性记成「什么都没发生」。
+修法：Allowed 在 runHandler 返回后立即置位——到达执行体是既成事实，与
+成败无关，成败由 Err 表达（Allowed=true 且 Err!=nil 即「执行体跑过但失败」，
+含 panic 路径）；Acted() 的未声明兜底从「Err==nil」改为「Allowed」——门禁
+拦下 ⇒ 没动，到达过执行体 ⇒ 按动了保守处理（副作用可能已施加，审计面
+宁可记「动了」）。字段与 doc 注释同步更新。
+测试：TestRecordAllowedMeansReached（到达+回包失败 ⇒ Allowed=true、Err 留痕、
+Acted=true）；TestExactlyOneRecordPerOutcome 期望表区分 allowed/succeeded；
+TestRecordActedFallsBackToAllowedWhenUndeclared 重写为新兜底语义并钉住
+门禁拦下 ⇒ 没动。
+
+### 修复(injectband)：source 属性值实体转义防属性逃逸（#68）
+
+根因：Wrap 把 source 直接拼进 source="…"——SanitizeBody 只转义
+system-reminder 标签形态，「"」与「>」不转义：source 含「"」即闭合属性、
+「>」即提前闭合开标签，其后文本成为顶层 prompt 内容。source 取工具名/
+MCP server 名等配置来源时（非编译期常量）现实可触达。
+修法：sourceEscaper（strings.NewReplacer 单遍，& 最先防二次转义）做 XML
+属性级实体转义（& < > " '），source 转义后才进属性值；正常 source（无
+这些字符）逐字透传，不影响既有输出。
+测试：TestWrapEscapesSourceAttribute——逃逸序列全部实体化、未转义属性边界
+只剩外层一个、开标签完整闭合、& 转义不二次处理、正常 source 原样透传。
+
+### 修复(fence)：数据区标题消毒与无前导管道表格行中和（#59 #67）
+
+#59 根因：Data(title, content) 把 title 直接拼进围栏头，不做任何消毒——
+title 含「】===\n注入指令\n===【数据区：」即可闭合围栏头、把注入文本抬出
+数据区获得指令待遇，且 n==0 静默绕过告警信号。修法：sanitizeTitle——换行
+（\n/\r/\r\n）归一为空格（围栏头必须单行）、fenceMark 同 content 中和
+（「【数据区」→「【 数据区」）、「】」替换为「]」（防提前闭合）；title 中
+的围栏标记计数并入 n，告警信号不再静默。
+#67 根因：EscapeUntrusted 的表格行判定只认行首「|」，GFM 表格行前导管道
+可选——「name | score」表头与「--- | ---」分隔行（Trim "=-" 留下 " | "
+≠ ""，水平线判定也漏）都放行，三行即可伪造「汇总表」。修法：isPipeTableLine
+——分隔行形态（Trim "|:-= " 为空，覆盖 ---|--- / :--|--: 等）或行内含
+「 | 」即插零宽空格；分隔行是 GFM 表格成立的必要条件，中和掉它伪造表就立
+不起来。无空格「a|b」刻意不判（误伤面大于收益，注释说明）。
+测试：fence_test.go TestData_TitleSanitized（伪造头/尾序列中和、单行约束、
+告警信号计数、CRLF/CR 变体）；escape_test.go
+TestEscapeUntrustedGFMTableWithoutLeadingPipe（表头/分隔行/对齐形态/三件套
+逐行中和、普通文本不误伤）。
+
+### 修复(egress)：域名解析围栏、scheme 白名单与 DialTLS 拨号守卫补全（#60 #61 #74）
+
+#60 根因：checkHost 对域名直接放行（不解析），整套 IP 策略（私网/云元数据/
+CGNAT/保留段/exotic 词法）只对 IP 字面量生效——解析到内网的域名（如
+169.254.169.254.nip.io）全量绕过，LLM 可控 URL 场景零 DNS-rebinding 防护。
+修法：新增 CheckResolving / CheckHostResolving（及 Policy.CheckResolving 派生
+入口）：域名经 net.Resolver（最小接口 Resolver，可注入）解析后全部结果逐个过
+与字面量同一套 IP 策略（addrPolicy 单源，NAT64/4in6 载体归一共用）；解析失败、
+空结果、无法判定的解析结果一律 fail-closed 阻断；返回全部已检地址供调用方
+拨号钉住以闭合 TOCTOU。既有域名放行行为保留（preflight 取舍），但「域名=零
+防护」警示抬到包注释顶部与各 Check* godoc。
+#61 根因：Check/CheckWith 从 url.Parse 后只取 Hostname，不读 Scheme——凡有
+host 的非 http(s) URL（file://localhost、gopher://、ftp://、ws://）与空
+scheme 相对 URL 都走「域名不解析→放行」分支。修法：checkScheme 白名单
+（仅 http/https，其余 BlockedError），Check/CheckWith/CheckResolving 三入口
+共用；白名单而非黑名单：未评估过 host 语义的 scheme 默认过不去。
+#74 根因：拨号守卫挂了 DialContext/Dial/DialTLSContext，漏读同样废弃的
+Transport.DialTLS——DialTLSContext==nil 且 DialTLS!=nil 时 net/http 对 HTTPS
+走 DialTLS，整路绕过围栏。修法：与 Dial 对称处理——读 clone.DialTLS，非 nil
+时包成 DialTLSContext 形态挂守卫，两个废弃字段随后清零（守卫已包进
+DialTLSContext，留旧字段只留一个读不到的岔路）。
+测试：resolve_test.go（stub resolver：私网/元数据/CGNAT/多结果混入/解析失败
+fail-closed/字面量口径/AllowLoopback/scheme）、egress_test.go（scheme 白名单）、
+client_test.go（只设 DialTLS 的 HTTPS 拦截与放行时保留调用方拨号器）。
+
+### 修复(logredact)：通用敏感形态收编、URL userinfo 文法修复与类型化容器下探（#57 #63 #64 #69 #75 #76 #77 #81）
+
+八个集成方实弹反哺缺陷一次修复，规则秩序契约（锚定凭据体的规则先于
+kv 规则、#52 tokens 收窄、#44 引号保形）全部保持不回退。
+- #57 根因：vendor-token-prefix 前缀名单缺 glpat-（GitLab PAT，官方格式
+  glpat-[A-Za-z0-9_-]{20,}）。修法：名单补入，与既有 ghp_/github_pat_
+  同形态处理；issue 复现文本入回归测试。
+- #63 根因：RedactValue 类型开关只认 map[string]any/[]any，map[string]string、
+  []string、[]map[string]any、struct 等类型化容器走 default 原样返回——
+  静默漏脱。修法：default 分支经 reflect 按 map/slice/array/struct/指针/
+  接口递归下探，字符串叶子过文本规则、字符串键/字段名过键名与载荷判定，
+  输出为副本；json.Number 特赦（数字保形）、[]byte 视为二进制原样、
+  未导出字段反射不可读原样、深度上限 64 防类型化值自引用环挂死。
+- #64 根因：URL 凭据规则 scheme 用封闭词表，驱动后缀（postgresql+psycopg2://、
+  mysql+pymysql://）与加密后缀（rediss://、mqtts://）、sftp:// 整体不命中。
+  修法：scheme 改 RFC 3986 通用形状 [A-Za-z][A-Za-z0-9+.-]*——凭据脱敏的
+  锚点是 `://user:pass@` userinfo 文法不是 scheme 名（同时落实 #75 的
+  任意 scheme 收编）。
+- #69 根因：hintMatch 组捕获失败（Group 越界/可选组未参与匹配）回退整段
+  MaskHint，尾 4 字符落在凭据上——正是 Rule.Group 注释自述的「线索=泄露」
+  陷阱。修法：回退分支一律全量打码 ****（宁可丢线索，不留尾巴），
+  Group=0 整段 hint 档不变。
+- #75 根因：通用敏感形态未收编 upstream，两个消费仓各自维护补丁表，
+  并集顺序纪律只存在于各自注释里。修法：收编 glpat-/AIza（Google API
+  key）/长 hex ≥32/任意 scheme userinfo 四形态；RedactWith/NewRedactor
+  把并集顺序语义文档化为契约——顺序固定先内置后扩展、扩展见已掩文本、
+  二次打码幂等、结构锚点保留、扩展先行用函数组合（先跑自己的再过
+  RedactWith(s, nil)）。长 hex 已知代价：SHA 校验和/无横线 UUID 一并掩
+  （over-mask 是安全方向，与凭证词表吞 bypass 同款取舍）。
+- #76 根因：结构递归有 map[string]string 盲区（并入 #63 反射下探修复），
+  且规则体系只有键名模式、无值模式检测缝，消费方（agent-harness pii 包）
+  只能整包自研递归器。修法：ValueOptions 增 ExtraRules——结构化路径每个
+  字符串叶子按「先内置后扩展」过 RedactWith，手机号/身份证等值模式
+  （地区/产品口径，会误掩 11 位订单号/毫秒时间戳）刻意不进内置表，由
+  调用方注入正则；RedactJSON 非法 JSON 回落路径同样生效。
+- #77 根因：URL 凭据规则用户名捕获组 [^\s:@/]+ 不允许为空，`://:password@`
+  空用户名文法（RFC 3986 合法、Redis/PostgreSQL 官方文档形态）整条静默
+  失配、密码原文落日志。修法：量词 + 改 *；纯用户名无密码形态
+  （ssh://git@github.com）刻意不掩——用户名不是凭据、该形态是 git clone
+  日志最高频 URL，token-作-用户名由 vendor 前缀规则兜住。
+- #81 根因：Authorization 方案锚定只有 Bearer，Basic <base64>（一解码即
+  明文 user:pass）在非词表键名（auth_header/proxy_auth）与散文形态下
+  整段泄漏。修法：推广为 RFC 7235 方案词表（Bearer|Basic|Negotiate|
+  Digest），Repl 用捕获组回填原方案词；Token 刻意不入表——散文
+  "tokens 500" 是 LLM usage 计量行，与 #52 计量字段不误掩契约冲突
+  （RE2 无环视分不开词形）；bareValue 的 scheme 前缀清单同源同步，
+  防 kv 规则吞 Negotiate/Digest 掩码后留孤儿段。
+
+### 修复(wire)：父侧执行单次调用期限、启动通道消费 ctx、输出字节预算与 Close 接线（#78 #79 #80）
+
+三个缺陷同根：wire 的自述契约（doc 注释）与实现脱节——契约承诺的兜底
+在代码里不存在。本提交把三条承诺逐条接线。
+#78 Server 从不执行 Request.DeadlineMS
+根因：frame.go 里 DeadlineMS 自述「由子进程声明、父侧执行……父侧必须
+自己兜住」，但 server.go 的 handle 直接透传父 ctx，字段全仓无消费方。
+修法：serveOne 调 handler 前按「子侧声明与宿主上限（新增
+WithMaxCallDeadline）取较小者」派生 ctx.WithTimeout；期限到不等
+handler（父侧不把兜底寄托在 handler 自觉上），直接回 kind=transient
+（toolfail 把超时归瞬时故障）的类型化失败帧，迟到的成功结果不投递；
+在途闸等 handler goroutine 退出才还，防止「声明短期限+挂死 handler」
+绕过在途上限刷 goroutine。handler panic 也会喂满 done 通道，不吊死名额。
+#79 Starter.Start / Runner.AwaitStart 忽略 ctx
+根因：两处都是裸调阻塞 ReadFrame（Starter 连写帧阶段也是阻塞 Write），
+ctx 参数从未被消费；子程序活着但不回帧时管道不关，父/子侧永久挂死。
+修法：读、写都改为「goroutine 执行 + select ctx.Done()」；ctx 到期时
+主动关底层连接（实现 io.Closer 时）——既解除阻塞中的读写，又让对端
+读到 EOF 自行终止（不变量 5：管道关闭是最强的取消信号）；返回包装了
+ctx.Err() 的错误，errors.Is 可判 DeadlineExceeded/Canceled。不可关的
+底层连接在 doc 写明限制（ctx 仍返回，阻塞读 goroutine 等连接自然断）。
+#80 MaxBytes 从不拦截 + Close() 是死字段
+根因（双重）：serveOne 丢弃 charge(0, len(Value)) 的返回值，超限响应
+整帧照投、usedBytes 恒停阈值下；Close() 置位的 closed 无任何读取方，
+「关闭只停接受新调用」是空头承诺。
+修法：超限响应按调用数超限同款回 kind=rate_limited 的「输出字节配额
+已用尽」帧（不静默整投、也不悄悄截断——截断会让子侧误以为拿到完整
+结果）；超限那笔不落账（charge 拒绝即不扣，与 MaxCalls 语义一致）。
+Close 接线：置停收标志（Serve 逐帧检查）+ 关底层连接（可关时）解除
+阻塞读，Serve 干净返回 nil，子侧读 EOF 全部在途失败。
+附带：新增包内 goSafe（panic 被 recover 并落日志），本包新起的
+goroutine 一律走它（仓规「禁裸 go func」；不引 oekit/concurrency 是
+为了不动 go.mod 的依赖面，按 oekit/pkg「包内 goSafe」先例同型实现），
+readLoop / serveOne 两处存量裸 go 一并收编。
+测试：期限执行（含 handler 不理 ctx、上限钳制三象限、ctx 带 Deadline）、
+MaxBytes 拒付与跨调用累计、Close 停收；启动通道两条挂起象限（读装死、
+写不读）+ AwaitStart 取消，全部真管道真超时（net.Pipe 回环，无长 sleep）。
+
+### 修复(permgate)：内容匹配 fail-closed 收口与只读档白名单例外（#58 #62 #65 #66 #70 #71 #72）
+
+按 issue 逐条（根因 → 修法）：
+- #58 checkStandard 把只读拦截排在白名单/allow 之前，只读档下运维
+  显式信任的单个写工具也一律拒，下游被迫在 permgate 外私设本地
+  override。修：配置白名单提升到「项目 deny 之后、只读拦截之前」的
+  break-glass 位次（issue 倾向的方案 1）——白名单压过只读档与
+  project ask，硬禁（disallowed/project deny）仍压过白名单；RuleID
+  标 rule.allowedTools 保持审计可辨。ProjectRules.Allow 不在此列
+  （#24 的「只读=禁写」不因项目规则弱化）。
+- #62 前缀规则只看整条命令开头，`git status && curl evil` 命中
+  `git status:*` 即整条放行，操作符后任意命令搭车。修：command 形态
+  subject（含字符串输入本身）按 shell 操作符（; && || | 换行，引号内
+  不拆，stdlib 手写无第三方依赖）拆段；段级量词按极性取保守侧——
+  allow/会话授权须每段命中，deny/ask 任一段命中即拦。
+- #65/#72 subjects 只认 string 与 map[string]any，map[string]string
+  与 struct 入参静默落 nil，内容级 deny 规则全部失配（deny 绕过，
+  fail-open）。修：补 map[string]string 同构分支 + reflect 兜底
+  （json tag/字段名归一比对、匿名嵌入、string 键 map）。
+- #66 Service 宣称并发安全但导出配置字段无锁读。修：Check 全程持
+  锁内 config 快照，新增 Update 热更新入口（锁内整体换值）与
+  SessionAllows 审计读口；文档写明装配期字段与 Update 的约束，
+  -race 并发回归兜底。
+- #70 AllowForSession 重复登记不折叠，规则表线性膨胀稀释「规则表=
+  授权真相」。修：登记前查重（同 tool+content 直接返回），新增
+  SessionAllows() 带锁快照读口。
+- #71 deny 前缀边界只认空格/tab、wildcard `.` 不吃换行，`rm\n-rf /`
+  绕过 `rm:*`/`rm*`（fail-open）。修：拆段使换行成为命令分隔 +
+  前缀边界放宽到任意空白（unicode.IsSpace）+ wildcard 编译加 (?s)
+  跨行透明，三层兜底。
+
+### 修复(logredact)：usage 计量字段误掩 / 掩值引号形状 / 复合键+整值掩+键名回调（#50 #51 #52）
+
+guardx#52——tokens? 后缀收窄（数据损坏方向静默错，比漏打更坏）：
+- tokens 复数只在「凭证前缀段 + tokens」（credTokenPrefix 枚举）或整键恰为
+  tokens 时命中；prompt_tokens/completion_tokens/total_tokens/cached_tokens/
+  reasoning_tokens 及 camelCase 变体（promptTokens 等）不再整值打码
+- 单数 *_token / xToken 保持全量命中（几乎恒为凭证）；裸复数 tokens JSON 面
+  保留（令牌池整键 ^tokens$）、文本面不命中（RE2 无环视，与 scout_tokens
+  无法区分——已知不对称，结构化载荷走 JSON 面）
+- JSON 键面词表拆开声明（jsonCredentialSuffixGeneral）：分隔符收 [-_] 全集，
+  修复共用文本面常量带入的窄分隔符（x-api-key kebab 形态此前会被漏判）
+guardx#50——掩值保引号形状：
+- 掩码保留值原本的引号（kvSeparator 保形 v0.17 已做，本批补钉子）
+- 新增截断值兜底规则：日志截断落在开引号后（无收尾引号）时 v0.18.0 全部
+  失配 ⇒ 整值原文泄漏；掩码保留开引号（掩值不改引号有无，下游「值以引号
+  收尾」模式仍可匹配）
+- 双引号值形态补转义感知（\\.）："a\\"b" 不再留下 b"} 半截残形
+guardx#51——复合键/整值掩/键名回调：
+- 新增括号整值规则：凭证值是 JSON 数组/对象时整值换掉（含截断兜底），
+  不再啃出 ****"a","b"] 半截对象
+- 暴露 IsCredentialKey 内置键名谓词 + ValueOptions.IsCredentialKey 回调
+  （RedactValueOpts / RedactJSONOpts）：集成方喂自己的判定，替掉为兜自家
+  键形态维护的绕行脱敏器；回调只加不减（内置「值必被打码」承诺不松动）
+新增 issue_fix_test.go 回归钉子（四组形态 + 存量承诺不回退）；
+logredact 全量 -race 绿。
+关联 oagentkit/guardx#50 oagentkit/guardx#51 oagentkit/guardx#52
+
+- 构建：依赖地板对齐——pkg → v0.61.4
+- 构建：依赖地板对齐——pkg → v0.61.3
+- 构建：依赖地板对齐——pkg → v0.61.2
+- 构建：依赖地板对齐——pkg → v0.61.2
+- 构建：依赖地板对齐——pkg v0.60.0 → v0.61.1
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.89.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.89.0` | `v0.89.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.89.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.88.1` | `v0.89.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.54.0` | `v0.55.0` |
+| `github.com/oekit/pkg` | `v0.87.0` | `v0.88.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.54.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.52.0` | `v0.54.0` |
+| `github.com/oekit/pkg` | `v0.85.0` | `v0.87.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.52.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.51.0` | `v0.52.0` |
+| `github.com/oekit/pkg` | `v0.83.0` | `v0.85.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.85.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.84.0` | `v0.85.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.84.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.83.0` | `v0.84.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.83.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.82.0` | `v0.83.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.46.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.45.0` | `v0.46.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(modernize)：sort.* → slices.*/min-max 内建——吃 Go 1.21+ 标准库，零行为变化
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.41.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.41.0` | `v0.41.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.40.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.39.0` | `v0.40.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.39.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.38.0` | `v0.39.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.38.0
+
+pkg v0.38.0（minor 新增，无 API 变更）落地，发版时刻地板时效门禁要求追平。
+兼容性实测：go build / go vet / go test -race -count=1 ./... 全绿，go mod tidy -diff 无漂移。
+
+- 杂务(deps)：依赖地板追到最新——pkg v0.37.6 / concurrency v0.29.0 / logx v0.8.11（按本仓依赖取齐）
+
+发版时刻地板时效门禁要求追平。concurrency v0.29.0 为纯新增（四原语 feat），无 API 变更。
+兼容性实测：go build / go vet / go test -race -count=1 ./... 全绿，go mod tidy -diff 无漂移。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.37.4
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.37.3` | `v0.37.4` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(build)：补统一 Makefile——本地 ci 门禁与共享 CI 同口径（agentkit#138）
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.37.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.36.0` | `v0.37.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.36.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.35.2` | `v0.36.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+
+- CI：go-version 1.24 → 1.26——go 指令已被 oekit/pkg v0.45.0 顶至 1.26.0，薄调用层同步
+
+- 文档(backend)：登记 kernel 侧兼容门面的拆除窗口
+
+kernel 的 backend 兼容门面（核心已上抛本仓 v0.34.0）自 kernel v0.100.0
+起存续，保留 1 个 minor 至 v0.101.0 拆除（2026-12-13 owner 拍板，
+待办 kernel#752）。goagent-runtime 44 文件改指上游已合入（PR #241）
+⇒ 门面零外部消费方。
+下游提示：本仓 backend 是唯一真实实现处，勿新增对 goagent-kernel/backend
+的依赖。README 包表 backend 行补该窗口与指引。
+
+- 文档(readme)：注入场景配方表——场景→原语→组合查表（#136）
+
+fence/injectband 的「分工」doc 完整，但「一个具体场景该用哪个（或怎么组合）」
+没有查表答案——消费方要自己读两个包的哲学再拍方案，而拍错的恰是安全面
+（下游 git-ferry 收编时的真实决策链：四条路逐一试错，最终选
+injectband.Wrap 并只能把推理写进注释）。
+在 README「提示注入的两个方向」下新增「常见注入场景配方表」：
+| 场景 | 配方 |
+|---|---|
+| 记忆/系统结论注入对话 | injectband.Wrap(source, body) |
+| 工具结果/外部 agent 产出回填对话 | injectband.Wrap("tool-result:"+id, body)（大段资料先 fence.Data 圈数据区） |
+| 抓取的网页/长文档进 prompt | fence.Data(title, content) 圈数据区 + 外层 injectband.Wrap 声明来源 |
+| 用户输入/LLM 产出嵌入模板渲染面 | fence.EscapeUntrusted 后嵌入 |
+每行附「为什么是这个」：先对伪造方向再选原语——伪造数据区边界标记 →
+fence；伪造系统标记 → injectband；内容自身越权 → EscapeUntrusted。
+另补只措辞声明的反例与 fence.Data 参数序警告。
+表项逐个核对过现有 API（go doc 验证）：injectband.Wrap(source, body)、
+injectband.SanitizeBody（Wrap 内建，不必手转）、fence.Data(title, content)
+（title 在前——issue 正文所写 fence.Data(body, title) 与实际签名相反）、
+fence.EscapeUntrusted(s)。纯文档改动，无新 API。
+
+
+- 测试(egressproxy)：修 #123 端到端用例——nil Context 换 context.Background（SA1012），隧道数据改从 bufio.Reader 读防同段缓冲丢字
+- 测试(logredact)：修掉语料构造里的无效赋值（ineffassign）（#120）
+
 ## [v0.34.0] — 2026-12-13
 
 ### 新增(backend)：新增任务式执行后端契约面——收编 goagent-kernel#658 的 backend 半件（guardx#254）
