@@ -254,14 +254,18 @@ func hostKeyMatch(key string, opts ValueOptions) bool {
 var hostSegmentCache sync.Map // 归一词元 string → *regexp.Regexp
 
 // hostSegmentRe 单词元的分段匹配正则（缓存单源）。多段词元（如 "api_key"）
-// 的分隔符放开为 [_-]——与内置表的 api[_-]?keys? 家族同款弹性；下划线不被
-// QuoteMeta 转义（字面保留），横线转义为 `\-`，两个形态一并放开。
+// 的分隔符放开为 [_-]——与内置表的 api[_-]?keys? 家族同款弹性。Go 的
+// regexp.QuoteMeta **不转义** `-`（specialBytes 只含 \.+*?()|[]{}^$），横线
+// 在 quoted 里保持字面——两个分隔符各自字面替换为 [_-]（审计 2026-12-24：
+// 此前 replacer 有一支盯 `\-`，QuoteMeta 从不产出该形态，死代码——kebab
+// 词元（access-token）对 snake 键（access_token）整类失配，宿主按自家
+// kebab 键书写的词表漏掩，错误方向是漏脱敏）。
 func hostSegmentRe(token string) *regexp.Regexp {
 	if re, ok := hostSegmentCache.Load(token); ok {
 		return re.(*regexp.Regexp)
 	}
 	quoted := regexp.QuoteMeta(token)
-	flexible := strings.NewReplacer("_", "[_-]", `\-`, "[_-]").Replace(quoted)
+	flexible := strings.NewReplacer("_", "[_-]", "-", "[_-]").Replace(quoted)
 	re := regexp.MustCompile(`(?:` + flexible + `)(?:[_-][a-z0-9_-]*)*$`)
 	stored, _ := hostSegmentCache.LoadOrStore(token, re)
 	return stored.(*regexp.Regexp)
