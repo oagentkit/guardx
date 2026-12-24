@@ -42,10 +42,10 @@ func TestHostSegmentKebabSnakeElasticity(t *testing.T) {
 		in   string
 		want string
 	}{
-		{`{"vault_lease":"secret123"}`, `{"vault_lease":"****"}`},  // kebab 词元 vs snake 键（修复前漏掩）
-		{`{"vault-lease":"secret123"}`, `{"vault-lease":"****"}`},  // 同形
+		{`{"vault_lease":"secret123"}`, `{"vault_lease":"****"}`},     // kebab 词元 vs snake 键（修复前漏掩）
+		{`{"vault-lease":"secret123"}`, `{"vault-lease":"****"}`},     // 同形
 		{`{"vault_lease_id":"lease-1"}`, `{"vault_lease_id":"****"}`}, // 分段口径的后续段
-		{`{"other":"secret123"}`, `{"other":"secret123"}`},         // 无关键不误掩
+		{`{"other":"secret123"}`, `{"other":"secret123"}`},            // 无关键不误掩
 	}
 	for _, tc := range cases {
 		if got := string(RedactJSONOpts([]byte(tc.in), opts)); got != tc.want {
