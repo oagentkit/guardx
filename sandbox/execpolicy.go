@@ -260,6 +260,17 @@ func (p ExecPolicy) judgeLimits(l Budget) error {
 		{"MaxMemory", p.Limits.MaxMemory, l.MaxMemory, p.Limits.MaxMemory > 0},
 	}
 	for _, it := range items {
+		// 负值 fail-closed（guardx#277）：声明侧负数既不是「未给出」（!= 0）也不是
+		// 「超出」（< want），此前直接通过——负预算被当成满足正预算策略。策略侧
+		// 负数更不是要求：require 判的是 > 0，负值会被跳过，同样必须显式拒。
+		if it.want < 0 {
+			return errors.Wrap(ErrLimitsExceeded, "sandbox: 策略的资源上限为负值（配置错误）",
+				"limit", it.name, "policy", it.want)
+		}
+		if it.got < 0 {
+			return errors.Wrap(ErrLimitsExceeded, "sandbox: 声明的资源上限为负值",
+				"limit", it.name, "declared", it.got)
+		}
 		if !it.require {
 			continue
 		}
