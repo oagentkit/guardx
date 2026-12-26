@@ -754,7 +754,8 @@ func mixedGlobContent(content string) bool {
 // 路径不在规则审视面内（`git status $(curl evil)` / `git status > /etc/passwd`
 // 搭 `git status:*` 的车曾原样放行，与「拆不动的形态宁可失配」的包注释承诺
 // 相反）。
-// Deny/Ask 侧的替换体守门方向相反（guardx#181）：段内含命令替换面时**视为
+// Deny/Ask 侧的替换体守门方向相反（guardx#181）：段内含命令替换面（含引号外
+// 进程替换 `<(`/`>(`，guardx#285）时**视为
 // 命中**——替换体不可字面核对，deny 是最后一道硬闸，yolo/白名单下 deny
 // 失配即无确认放行（漏放方向），宁可误拦；ask 同侧（不可解析的段强制问）。
 // 混用形态（#183）退化为 glob 前缀匹配（wildcardPrefixMatch）：宽于字面前缀
@@ -829,13 +830,18 @@ func wildcardPrefixMatch(pattern, sub string) bool {
 }
 
 // hasCommandSubstitution 报告段内是否存在命令替换/参数展开面（`$(`、反引号、
-// `${`——guardx#144 的 allow 守门）。扫描口径：
+// `${`、引号外进程替换 `<(`/`>(`——guardx#144 的 allow 守门 / #181 deny 守门 /
+// #285 进程替换）。扫描口径：
 //   - 单引号内是字面（不计数）——shell 语义，`'$(x)'` 原样传递；
 //   - 双引号内 `$(…)` 与反引号**照样执行**、`${…}` 照样展开（双引号不是
-//     护身符，计数）；
-//   - 反斜杠转义的 `\$`、`\“、`\${` 为字面（不计数）。
+//     护身符，计数）；但双引号内的 `'` 是普通字面字符，**不得**开启单引号区
+//     （否则 `" '" $(cmd) " '"` 会让扫描状态卡死、替换面隐身，guardx#284）；
+//   - 进程替换 `<(`/`>(` 只在引号外成立（引号内是字面），在引号外计数
+//     （guardx#285）；
+//   - 反斜杠转义的 `\$`、`\“、`\${`、`\<(` 为字面（不计数）。
 func hasCommandSubstitution(seg string) bool {
 	inSingle := false
+	inDouble := false
 	for i := 0; i < len(seg); i++ {
 		c := seg[i]
 		switch {
@@ -843,11 +849,28 @@ func hasCommandSubstitution(seg string) bool {
 			if c == '\'' {
 				inSingle = false
 			}
+		case inDouble:
+			switch c {
+			case '\\':
+				i++ // 双引号内反斜杠转义下一字符（\" 不提前收尾，\$( 为字面）
+			case '"':
+				inDouble = false
+			case '$':
+				if i+1 < len(seg) && (seg[i+1] == '(' || seg[i+1] == '{') {
+					return true
+				}
+			case '`':
+				return true
+			}
 		case c == '\\':
 			i++ // 转义下一字符（与 splitCommand 的 \x 字面化同口径）
 		case c == '\'':
 			inSingle = true
+		case c == '"':
+			inDouble = true
 		case c == '$' && i+1 < len(seg) && (seg[i+1] == '(' || seg[i+1] == '{'):
+			return true
+		case (c == '<' || c == '>') && i+1 < len(seg) && seg[i+1] == '(':
 			return true
 		case c == '`':
 			return true

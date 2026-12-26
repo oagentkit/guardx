@@ -137,3 +137,25 @@ func TestJudgeExecPassesPinnedJob(t *testing.T) {
 		t.Fatalf("合法作业应通过策略判定，实得 %v", err)
 	}
 }
+
+// TestJudgeExecRejectsNegativeBudget 负预算声明不得经 JudgeExec 放行（guardx#277）。
+func TestJudgeExecRejectsNegativeBudget(t *testing.T) {
+	policy := sandbox.ExecPolicy{Limits: sandbox.Budget{MaxMemory: 1 << 30}}
+	negative := []struct {
+		name   string
+		budget sandbox.Budget
+	}{
+		{"MaxMemory=-1", sandbox.Budget{MaxMemory: -1}},
+		{"WallClock<0", sandbox.Budget{WallClock: -time.Second}},
+		{"MaxCalls<0", sandbox.Budget{MaxCalls: -1}},
+		{"MaxBytes<0", sandbox.Budget{MaxBytes: -1}},
+	}
+	for _, tc := range negative {
+		t.Run(tc.name, func(t *testing.T) {
+			j := Job{Image: digestImage, Budget: tc.budget}
+			if err := j.JudgeExec(policy); !errors.Is(err, sandbox.ErrLimitsExceeded) {
+				t.Fatalf("负预算必须被 JudgeExec 拒为 ErrLimitsExceeded，实得 %v", err)
+			}
+		})
+	}
+}

@@ -159,7 +159,7 @@ func precheckIPs(ctx context.Context, host string, lookup func(context.Context, 
 		return errors.Wrap(err, "出站目标解析失败", "host", host)
 	}
 	if len(ips) == 0 {
-		return errors.Wrap(ErrBlockedName, "出站目标解析为空", "host", host)
+		return emptyResolvedErr(host)
 	}
 	for _, ip := range ips {
 		if err := checkIP(host, ip, opts); err != nil {
