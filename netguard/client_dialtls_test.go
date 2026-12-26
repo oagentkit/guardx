@@ -88,7 +88,7 @@ func TestNewTransportGuardsDialTLS(t *testing.T) {
 			if tc.wantErr {
 				if err == nil {
 					body, _ := io.ReadAll(resp.Body)
-					resp.Body.Close()
+					_ = resp.Body.Close()
 					t.Fatalf("Allow{}（回环全拒）下请求应被守卫拦截，实际直达目标并拿到响应 body=%q", body)
 				}
 				if !strings.Contains(err.Error(), "出站目标已拒绝") {
@@ -100,7 +100,7 @@ func TestNewTransportGuardsDialTLS(t *testing.T) {
 				t.Fatalf("放行回环时自定义 TLS 拨号路径应正常可达，实得 %v", err)
 			}
 			body, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if string(body) != "REACHED-TARGET" {
 				t.Errorf("响应体=%q，应为 REACHED-TARGET", body)
 			}
