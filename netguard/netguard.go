@@ -163,6 +163,11 @@ func CheckURLWithResolver(ctx context.Context, rawURL string, allow Allow, r URL
 	} else {
 		ips = resolved
 	}
+	// 空解析结果 fail-closed（guardx#275）：与拨号层 precheckIPs 同口径——
+	// 「没有任何可判定的地址」不是「所有地址都合规」，循环零次不等于通过。
+	if len(ips) == 0 {
+		return emptyResolvedErr(host)
+	}
 	eopts := allow.egressOptions()
 	for _, ip := range ips {
 		if err := egress.CheckHostWith(ip.String(), eopts); err != nil {
@@ -297,4 +302,11 @@ func lookupIP(ctx context.Context, host string, r URLResolver) ([]net.IP, error)
 		return r.LookupIP(ctx, "ip", host)
 	}
 	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+// emptyResolvedErr 解析结果为空时的统一判据（guardx#275）：校验层与拨号层
+// 共用同一错误语义——空结果 fail-closed，按 ErrBlockedName 拒绝，不得当成
+// 「所有地址都合规」放行。
+func emptyResolvedErr(host string) error {
+	return errors.Wrap(ErrBlockedName, "出站目标解析为空", "host", host)
 }

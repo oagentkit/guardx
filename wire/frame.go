@@ -3,9 +3,14 @@ package wire
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 )
+
+// errFrameTooLarge 帧负载超过 MaxFrameBytes 的哨兵（guardx#283）：WriteFrame
+// 先检查后写、一字节都不写；serveOne 据此回类型化失败帧，而不是静默丢单。
+var errFrameTooLarge = errors.New("wire: 帧负载超过上限")
 
 // Version 协议版本。
 //
@@ -71,7 +76,7 @@ func WriteFrame(w io.Writer, v any) error {
 		return fmt.Errorf("wire: 帧序列化失败: %w", err)
 	}
 	if len(payload) > MaxFrameBytes {
-		return fmt.Errorf("wire: 帧负载 %d 字节超过上限 %d", len(payload), MaxFrameBytes)
+		return fmt.Errorf("%w: %d 字节超过上限 %d", errFrameTooLarge, len(payload), MaxFrameBytes)
 	}
 	buf := make([]byte, 4+len(payload))
 	binary.BigEndian.PutUint32(buf[:4], uint32(len(payload)))
