@@ -387,14 +387,7 @@ func redactReflect(v any, payload map[string]struct{}, opts ValueOptions, depth 
 		if rv.Type().Elem().Kind() == reflect.Uint8 {
 			// UTF-8 文本载荷按文本处理（JSON→键感知 / 非 JSON→文本规则）；
 			// 非 UTF-8 是真二进制——检测面为空，原样（base64 落盘）。
-			b, _ := v.([]byte)
-			if !utf8.Valid(b) {
-				return v
-			}
-			if json.Valid(b) {
-				return RedactJSON(b)
-			}
-			return RedactWith(string(b), opts.ExtraRules)
+			return redactByteSeq(rv, opts)
 		}
 		return walkReflectSeq(rv, payload, opts, depth)
 	case reflect.Struct:
@@ -418,6 +411,48 @@ func redactReflect(v any, payload map[string]struct{}, opts ValueOptions, depth 
 	default:
 		return v
 	}
+}
+
+// redactByteSeq 处理字节序列（[]byte、json.RawMessage、type MyBytes []byte、
+// [N]byte）的脱敏（guardx#274）：按 Elem().Kind()==Uint8 统一取字节视图——
+// 此前只对动态类型恰为 []byte 做断言，json.RawMessage 等命名类型断言失败得到
+// nil：顶层返回空串丢光 JSON，嵌套字段回填类型失配被 walkAssignable 兜底成
+// 原值 ⇒ 敏感 JSON 原样泄漏。
+//
+// 返回值保持原类型：slice 形态按原类型构造（json.RawMessage 仍是
+// json.RawMessage、命名 []byte 仍是命名类型）；[N]byte 长度固定，脱敏后长度
+// 变化无法还形时安全清零（宁可不留原文也不泄漏）。非 UTF-8 二进制原样。
+func redactByteSeq(rv reflect.Value, opts ValueOptions) any {
+	n := rv.Len()
+	b := make([]byte, n)
+	for i := range n {
+		b[i] = byte(rv.Index(i).Uint())
+	}
+	if !utf8.Valid(b) {
+		return rv.Interface()
+	}
+	var out []byte
+	if json.Valid(b) {
+		out = RedactJSON(b)
+	} else {
+		out = []byte(RedactWith(string(b), opts.ExtraRules))
+	}
+	if rv.Kind() == reflect.Array {
+		if len(out) != n {
+			return reflect.Zero(rv.Type()).Interface()
+		}
+		arr := reflect.New(rv.Type()).Elem()
+		for i, c := range out {
+			arr.Index(i).SetUint(uint64(c))
+		}
+		return arr.Interface()
+	}
+	// slice（含命名类型 json.RawMessage / MyBytes）：保持原动态类型。
+	sl := reflect.MakeSlice(rv.Type(), len(out), len(out))
+	for i, c := range out {
+		sl.Index(i).SetUint(uint64(c))
+	}
+	return sl.Interface()
 }
 
 // stringValueOf 取「动态类型恰为 string」的值（命名 string 类型不算——掩码
