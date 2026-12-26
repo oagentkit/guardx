@@ -2,6 +2,143 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.2] — 2026-12-26
+
+### 修复(permgate)：派发器档案补齐长形态值旗与 sudo -h
+
+dispatchPrefixes 的 sudo/env 值旗档案只登记短旗，--user/--prompt/
+--chdir 等长形态与 sudo -h 未登记：其值被误当内核候选，派发器解包
+失败，内层 bash -c 脚本对 deny 规则不可见，yolo 直通。补齐 sudo 长
+形态值旗（--user/--group/--prompt/--host/--chdir/--close-from/--type/
+--role/--chroot/--command-timeout/--other-user/--target/--timeout）与
+-h，env 补 -C/--chdir/--unset；补端到端回归用例。
+Closes #286
+
+### 修复(permgate)：命令替换扫描补双引号状态与进程替换识别
+
+hasCommandSubstitution 不追踪双引号：双引号内单引号（bash 下是字面）
+把 inSingle 卡成 true，其后 $(...) 整段被当字面跳过，allow 前缀车与
+deny/ask 替换体命中同时失效（#284）。
+另进程替换 <(...)/>(...) 与 $() 同类但此前不在扫描面，deny/ask 的
+「替换体段视为命中」漏掉它（#285）。现在：补 inDouble 状态（双引号内
+反斜杠跳字符、$( / ${ / 反引号照样计数，单引号不开启单引号区）；引号外
+<( / >( 视为替换面（引号内为字面，转义不计数）。补单元与端到端用例。
+Closes #284
+Closes #285
+
+### 修复(fence)：sanitizeTitle 折叠 U+2028/U+2029
+
+sanitizeTitle 只归一 \r\n/\r/\n，未收编 U+2028/U+2029；在承认 #184
+前提的渲染器侧围栏头被拆行、title 内攻击者文本抬出数据区。按 #184
+归一集将两者折叠为空格，围栏头保持单行。补回归用例。
+Closes #288
+
+### 修复(wire)：超帧响应回类型化失败帧，不再静默丢单
+
+serveOne 对 writeFrame 错误一律忽略；响应超过 MaxFrameBytes 时
+WriteFrame 先检查后写、什么都不写，已受理调用一个帧都不回，子侧只能
+等 ctx 超时。新增 errFrameTooLarge 哨兵，serveOne 捕获后回固定文案
+类型化失败帧（kind=permanent，「响应超出单帧上限 N 字节，未投递」，
+拒付帧不入账）。补超限响应 + 连接可用性回归用例。
+Closes #283
+
+### 修复(sandbox)：resolveDegrade 对 Lstat 不可解析组件 fail-closed
+
+降级路径此前只在 Lstat 成功且为符号链接时拒判，lerr != nil（权限拒绝 /
+ENOTDIR）被当普通名字文本拼回并参与包含判定，与注释「不可解析（权限）
+一律拒判」相反。现在除 ENOENT（不存在的尾段 = 写新文件常态）外，
+Lstat 失败一律返回 ErrFenceInvalid。补权限 0000、ENOTDIR 与正常新文件
+路径回归用例。
+Closes #282
+
+### 修复(ticket)：Issue/IssueStrict 拒绝 ttl<=0
+
+Store.Issue 此前不校验 ttl，零值/负值原样传给 Backend.Put：
+now.Add(ttl) 落成已到期票，签发返回成功却每张票立刻不可消费，
+配置错误伪装成票据过期。构造期对 ttl<=0 fail-fast 返回错误，
+不生成 id、不写 Backend；补零值/负值/正 TTL 回归用例。
+Closes #279
+
+### 修复(rbac)：Snapshot 词元转义，消除分隔符指纹碰撞
+
+Matrix.Snapshot 以 role=perm1,perm2\n 直接拼接，词表原样不校验：
+{"a":{"b,c"}} 与 {"a":{"b","c"}} 同指纹，role 含 =/换行、perm
+含换行同样破坏边界。对 role/perm 做 \\ , = \n \r 转义，普通词表输出
+不变（兼容旧格式），补含分隔符矩阵与增删改回归用例。
+Closes #278
+
+### 修复(sandbox)：负值资源上限在策略判定中 fail-closed
+
+judgeLimits 此前声明侧 got 只判 ==0 与 >want，负值两项都不命中直接通过；
+策略侧负值因 require 判 >0 被跳过，也被放行。现在声明侧与策略侧出现
+负值一律返回 ErrLimitsExceeded（策略侧按配置错误），并补 maxMemory 等
+四项表驱动负例与 backend.JudgeExec 回归用例。
+Closes #277
+
+### 修复(logredact)：字节序列统一取字节视图并保持原类型
+
+redactReflect 对 []byte 精确类型断言 v.([]byte)，json.RawMessage 等命名
+类型断言失败得 nil：顶层返回空串丢光 JSON，嵌套字段类型失配被
+walkAssignable 兜底成原值 ⇒ 敏感 JSON 原样泄漏。改为按 Elem().Kind()
+==Uint8 统一取字节视图（redactByteSeq）：slice 保持原动态类型
+（json.RawMessage/命名 []byte），[N]byte 脱敏后长度变化时安全清零。
+补 RawMessage、命名 []byte、[N]byte 的顶层与嵌套回归用例。
+Closes #274
+
+### 修复(netguard)：NewTransport 包住 DialTLSContext/DialTLS 拨号路径
+
+net/http 对 HTTPS 在 DialTLSContext 非 nil 时只走它、不经过
+DialContext，宿主为自定义 TLS 配置设置它时守卫整路被绕过。参照
+ egress#74：对克隆传输器的 DialTLSContext（及废弃 DialTLS）套同款
+DialFunc 守卫（名字层 + 解析预检 + RemoteAddr 核对），废弃字段清零。
+Closes #280
+
+### 修复(netguard)：策略订阅加每订阅者单调投递门
+
+并发写侧下 swapPolicy 的锁外 notify 顺序不保证与代次一致，旧一代通知
+可能晚于新一代到达；Subscribe 先登记再立即回调同样可能倒序。照 pii#296
+加 policySubscriber 单调投递门（旧代丢弃、并发到达合并为最新），并
+调整 Subscribe 次序：先立即回调、登记后补投窗口内变更。补并发写侧
+与订阅压力回归用例。
+Closes #276
+
+### 修复(netguard)：空 DNS 解析结果在校验层 fail-closed
+
+CheckURLWithResolver 对 (nil, nil) 的解析结果让 ips 循环零次执行后
+返回 nil（放行），与拨号层 precheckIPs 判 ErrBlockedName 相反。抽
+emptyResolvedErr 供两层共用，校验层空结果按 ErrBlockedName 拒绝，
+并补 CheckURLWithResolver / CheckChainWithResolver 回归用例。
+Closes #275
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.90.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.89.1` | `v0.90.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
+- 测试(netguard)：检查响应体 Close 返回值（errcheck）
+
+Closes #280
+
+- 测试(netguard)：逐跳名字层用例注入确定性解析器
+
+TestCheckChainBlockedNameEveryHop 此前走 CheckChainWith（真实 DNS），
+在 fake-IP / 通配 / 企业 DNS 下 example.com 可解析到保留段，起始跳
+先被 egress 拦截，Hop=2 断言失败。改用 CheckChainWithResolver +
+fakeResolver，用例只考名字层逐跳生效。
+Closes #273
+
+
 ## [v0.34.1] — 2026-12-24
 
 ### 新增(sandbox)：FSFence 文件系统围栏原语——root containment+符号链接落地+cwd 语义（#117）
