@@ -70,6 +70,10 @@ import (
 // 局限，不是本包装引入的）。
 //
 // 守卫只能挂在传输层：拨号发生在传输层内部，绕开传输层就没有拨号层防线。
+//
+// 宿主在 base 上设了 DialTLSContext（或废弃的 DialTLS）时同样包住（guardx#280）：
+// net/http 对 HTTPS 在该字段非 nil 时只走它、不经过 DialContext，不包就是整条
+// HTTPS 出站绕过守卫（egress#74 同款洞）。未设时保持 nil，仍走已挂守卫的 DialContext。
 func NewTransport(base *http.Transport, allow Allow) (*http.Transport, error) {
 	if base != nil && base.Proxy != nil {
 		return nil, fmt.Errorf(
@@ -84,17 +88,35 @@ func NewTransport(base *http.Transport, allow Allow) (*http.Transport, error) {
 	} else {
 		t = base.Clone()
 	}
-	if t.DialContext == nil && t.Dial != nil { //nolint:staticcheck // 适配废弃字段正是本分支的职责：宿主只设了 Dial，读它是修 #152 的前提
+	opts := DialOptions{Allow: allow}
+	switch {
+	case t.DialContext != nil:
+		t.DialContext = DialFunc(t.DialContext, opts)
+	case t.Dial != nil: //nolint:staticcheck // 适配废弃字段正是本分支的职责：宿主只设了 Dial，读它是修 #152 的前提
 		// 只设 Dial 的 base：把旧拨号器适配成 next（issue #152）——
 		// 守卫包住它，而不是用缺省拨号器把它替换掉。
 		next := t.Dial //nolint:staticcheck // 同上：读宿主设置的废弃字段再包进守卫
 		t.DialContext = DialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return next(network, addr)
-		}, DialOptions{Allow: allow})
+		}, opts)
 		t.Dial = nil //nolint:staticcheck // 清掉死字段：DialContext 已设，net/http 会忽略 Dial
-		return t, nil
+	default:
+		t.DialContext = DialFunc(nil, opts)
 	}
-	t.DialContext = DialFunc(t.DialContext, DialOptions{Allow: allow})
+	// TLS 拨号路径同样必须挂守卫（guardx#280，egress#74 同款洞）：net/http 对
+	// HTTPS 在 DialTLSContext 非 nil 时**只**走它、完全不经过 DialContext——
+	// 宿主为自定义 TLS 配置设了它，名字层/解析预检/RemoteAddr 核对就全被绕过。
+	// DialTLSContext 与 DialContext 同签名，直接套同一个 DialFunc 即可。
+	switch {
+	case t.DialTLSContext != nil:
+		t.DialTLSContext = DialFunc(t.DialTLSContext, opts)
+	case t.DialTLS != nil: //nolint:staticcheck // 废弃字段（无 ctx）兼容：宿主只设了对象 DialTLS 时不能放行
+		next := t.DialTLS //nolint:staticcheck // 同上：读宿主设置的废弃字段再包进守卫
+		t.DialTLSContext = DialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return next(network, addr)
+		}, opts)
+		t.DialTLS = nil //nolint:staticcheck // 清掉死字段：DialTLSContext 已设，net/http 会忽略 DialTLS
+	}
 	return t, nil
 }
 
