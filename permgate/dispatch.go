@@ -213,12 +213,17 @@ func lexSegTokens(s string) []segTok {
 // 内核候选必须命中派发器形态才解包——定位歪了
 // 只会"不解包"（原样保留，保守侧），不会错位解包。
 var dispatchPrefixes = map[string]prefixProfile{
-	// env [-i] [-0] [-u NAME] [-S CMD] [KEY=VAL…] CMD
-	"env": {bools: setOf("-i", "-0"), values: setOf("-u", "-S", "--split-string")},
+	// env [-i] [-0] [-u NAME] [-S CMD] [-C DIR] [KEY=VAL…] CMD
+	// 长形态值旗同样必须登记（guardx#286）：未登记旗的值会被误当内核候选，
+	// 派发器解包失败 ⇒ 内层脚本对 deny 规则不可见。
+	"env": {bools: setOf("-i", "-0"),
+		values: setOf("-u", "-S", "--split-string", "--unset", "-C", "--chdir")},
 	// sudo [-n -E -b -H -K -k -l -v -P -S -A -i -s] [-u USER] [-g GROUP]
-	// [-p PROMPT] [-C fd] … CMD
+	// [-p PROMPT] [-C fd] … CMD —— 短旗与长形态值旗成对登记（#286）。
 	"sudo": {bools: setOf("-n", "-E", "-b", "-H", "-K", "-k", "-l", "-v", "-P", "-S", "-A", "-i", "-s"),
-		values: setOf("-C", "-D", "-g", "-p", "-r", "-R", "-t", "-T", "-U", "-u")},
+		values: setOf("-C", "-D", "-g", "-p", "-r", "-R", "-t", "-T", "-U", "-u", "-h",
+			"--close-from", "--chdir", "--group", "--prompt", "--role", "--chroot", "--type",
+			"--command-timeout", "--other-user", "--user", "--host", "--target", "--timeout")},
 	// nohup [--append] CMD
 	"nohup": {bools: setOf("--append")},
 	// setsid [-c -e -f -s -w] CMD
