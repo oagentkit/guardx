@@ -52,6 +52,10 @@ func (m Matrix) ReadOnly(role string, writeFace map[string]bool) bool {
 // 声明的任何增删改都会改变指纹，授权面漂移因此可被指纹比对捕获。序列化
 // 是规范的（同矩阵恒同串），不是实现细节；跨版本依赖它请钉住本方法文档。
 //
+// 词元转义（guardx#278）：role/perm 含分隔符（逗号/等号/换行/反斜杠）时
+// 按 \\ / \, / \= / \n / \r 转义，保证「任何增删改都改变指纹」成立；
+// 不含这些字符的普通词表输出与旧格式逐字相同（兼容）。
+//
 // nil/空矩阵返回空串（指纹意义上的「空授权面」）。
 func (m Matrix) Snapshot() string {
 	var b strings.Builder
@@ -59,9 +63,30 @@ func (m Matrix) Snapshot() string {
 		perms := slices.Clone(m[role])
 		slices.Sort(perms)
 		perms = slices.Compact(perms)
-		fmt.Fprintf(&b, "%s=%s\n", role, strings.Join(perms, ","))
+		escaped := make([]string, len(perms))
+		for i, perm := range perms {
+			escaped[i] = escapeSnapshotToken(perm)
+		}
+		fmt.Fprintf(&b, "%s=%s\n", escapeSnapshotToken(role), strings.Join(escaped, ","))
 	}
 	return b.String()
+}
+
+// snapshotEscaper Snapshot 词元转义（guardx#278）：role/perm 是宿主词表、原样
+// 不校验，若含分隔符（逗号/等号/换行/反斜杠）会让不同矩阵撞出同一指纹
+// （{"a":{"b,c"}} 与 {"a":{"b","c"}} 同为 "a=b,c\n"）。转义后
+// 分隔符只出现在结构位，序列化无歧义；不含特殊字符的普通词表输出逐字不变
+// （指纹格式向后兼容）。
+var snapshotEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	`,`, `\,`,
+	`=`, `\=`,
+	"\n", `\n`,
+	"\r", `\r`,
+)
+
+func escapeSnapshotToken(s string) string {
+	return snapshotEscaper.Replace(s)
 }
 
 // FindingKind lint 疑点类型。
