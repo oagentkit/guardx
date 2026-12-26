@@ -229,7 +229,19 @@ func (s *Server) serveOne(ctx context.Context, req Request) {
 		})
 		return
 	}
-	_ = s.writeFrame(resp)
+	if err := s.writeFrame(resp); err != nil {
+		// 超帧响应被 WriteFrame 先检查后写拒掉（guardx#283）：handler 已执行、
+		// 调用数已扣账，此前这里静默丢单——子侧一个帧都收不到，只能等 ctx 挂死。
+		// 回一条固定文案的类型化失败帧（父侧固定文案，不含对端可控内容；拒付帧
+		// 本身不入账，与 #188 记账口径一致）；重试必然同样超限，归 permanent。
+		if errors.Is(err, errFrameTooLarge) {
+			_ = s.writeFrame(Response{
+				V: Version, ID: req.ID, OK: false,
+				Kind:  string(toolfail.ClassPermanent),
+				Error: fmt.Sprintf("响应超出单帧上限 %d 字节，未投递", MaxFrameBytes),
+			})
+		}
+	}
 }
 
 // execResult 一次调用的执行产物。
