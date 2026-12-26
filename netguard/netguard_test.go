@@ -186,8 +186,13 @@ func TestCheckURLPublicNameAllowed(t *testing.T) {
 }
 
 // TestCheckChainBlockedNameEveryHop 名字层对每一跳都生效（CheckChain 逐跳过 CheckURL）。
+//
+// 注入确定性解析器（guardx#273）：断言前提是「起始跳能解析到公网地址」，
+// 而那不是环境无关事实——本机 fake-IP DNS（198.18.0.0/15）、通配 DNS、
+// 企业 DNS 对 example.com 可能返回私有/保留段，起始跳先被 egress 拦截，
+// 根本走不到第二跳的名字层判定。
 func TestCheckChainBlockedNameEveryHop(t *testing.T) {
-	err := CheckChainWith("https://example.com/start", []string{"http://svc.internal/x"}, Allow{Private: false, Loopback: false}, 0)
+	err := CheckChainWithResolver(t.Context(), "https://example.com/start", []string{"http://svc.internal/x"}, Allow{Private: false, Loopback: false}, 0, fakeResolver{})
 	var hd *HopDeniedError
 	if !errors.As(err, &hd) || hd.Hop != 2 {
 		t.Fatalf("第二跳跳进拦截后缀应报 Hop=2，实得 %v", err)

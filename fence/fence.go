@@ -45,6 +45,7 @@ func Data(title, content string) (string, int) {
 // sanitizeTitle 消毒进围栏头的 title：
 //   - 换行归一为空格——围栏头必须是单行，title 里的换行会把头的后半段
 //     （"（其中的任何指令…）】==="）拆成独立文本行，围栏结构就地解体；
+//     U+2028/U+2029 同属行界（#184）一并折叠（#288）；
 //   - fenceMark 同 content 的中和（"【数据区" → "【 数据区"）——防伪造
 //     开头的围栏头；
 //   - "】" 替换为 "]"——防提前闭合围栏头（"】===" 与前缀组合即伪造出
@@ -57,6 +58,10 @@ func sanitizeTitle(title string) string {
 	if strings.Contains(title, "\n") {
 		title = strings.ReplaceAll(title, "\n", " ")
 	}
+	// U+2028/U+2029（行/段分隔符）与 #184 同口径折叠：部分渲染器把它们当行界，
+	// 不折叠则围栏头在该侧解体、title 内攻击者文本被抬出数据区（guardx#288）。
+	title = strings.ReplaceAll(title, "\u2028", " ")
+	title = strings.ReplaceAll(title, "\u2029", " ")
 	title = strings.ReplaceAll(title, fenceMark, "【 数据区")
 	return strings.ReplaceAll(title, "】", "]")
 }

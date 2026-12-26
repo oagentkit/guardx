@@ -147,3 +147,49 @@ func TestCheckChainNilResolverKeepsDefaultPath(t *testing.T) {
 		t.Fatalf("nil 接缝下私网地址在放行面内应通过: %v", err)
 	}
 }
+
+// emptyResolver 返回空解析结果且无错误（自定义 URLResolver / 失败适配的合法形态）。
+type emptyResolver struct{}
+
+func (emptyResolver) LookupIP(context.Context, string, string) ([]net.IP, error) {
+	return nil, nil
+}
+
+// TestCheckURLEmptyDNSResultFailsClosed 空解析结果必须 fail-closed（guardx#275）。
+//
+// 校验层此前让空 ips 的循环零次执行后返回 nil（放行），而拨号层 precheckIPs
+// 明确判 ErrBlockedName——同一输入两层结论相反。空结果不是「所有地址都合规」。
+func TestCheckURLEmptyDNSResultFailsClosed(t *testing.T) {
+	err := CheckURLWithResolver(t.Context(), "https://empty.example/x", Allow{}, emptyResolver{})
+	if err == nil {
+		t.Fatal("空解析结果必须拒绝（不得放行）")
+	}
+	if !errors.Is(err, ErrBlockedName) {
+		t.Errorf("空解析结果应按 ErrBlockedName 拒绝（与拨号层同口径），实得 %v", err)
+	}
+	if !strings.Contains(err.Error(), "出站目标解析为空") {
+		t.Errorf("拒绝理由应为「出站目标解析为空」，实得 %v", err)
+	}
+}
+
+// TestCheckChainEmptyDNSResultFailsClosed 逐跳校验对空解析结果同样 fail-closed。
+func TestCheckChainEmptyDNSResultFailsClosed(t *testing.T) {
+	// 起始跳
+	err := CheckChainWithResolver(t.Context(), "https://empty.example/start", nil, Allow{}, 0, emptyResolver{})
+	var hd *HopDeniedError
+	if !errors.As(err, &hd) || hd.Hop != 1 || !errors.Is(err, ErrBlockedName) {
+		t.Errorf("起始跳空解析应报 Hop=1 + ErrBlockedName，实得 %v", err)
+	}
+	// 后续跳：起始跳用确定性公网解析器放行，第二跳空解析必须拒
+	res := resolverFunc(func(_ context.Context, _, host string) ([]net.IP, error) {
+		if host == "empty.example" {
+			return nil, nil
+		}
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	})
+	err = CheckChainWithResolver(t.Context(), "https://public.example/start", []string{"https://empty.example/x"}, Allow{Private: false}, 0, res)
+	hd = nil
+	if !errors.As(err, &hd) || hd.Hop != 2 || !errors.Is(err, ErrBlockedName) {
+		t.Errorf("第二跳空解析应报 Hop=2 + ErrBlockedName，实得 %v", err)
+	}
+}

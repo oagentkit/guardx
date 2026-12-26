@@ -141,6 +141,9 @@ func NewWithBackend(b Backend) *Store {
 // 随机源失败 ⇒ 显式报错（不降级成「可预测的 id」——票据 id 一旦可预测，
 // 单次消费语义就没有意义了）。
 //
+// TTL <= 0 ⇒ 显式报错（guardx#279：零值/负值 TTL 不是合法短时授权，不签发
+// 已过期票；需要立即过期请由调用方明确表达）。
+//
 // 容量已满 ⇒ 显式报错（见 DefaultMaxEntries 的说明）。
 //
 // 签发前**顺手回收过期票据**（issue #208）：被签发但从未被消费的票（链接
@@ -156,6 +159,13 @@ func NewWithBackend(b Backend) *Store {
 // IssueStrict（签发前校验绑定完整性）；确有「字段语义宿主自定义、允许留空」
 // 的场景再用本函数。
 func (s *Store) Issue(b Binding, ttl time.Duration) (string, time.Time, error) {
+	// ttl <= 0 在签发构造期 fail-fast（guardx#279）：零值/负值 TTL 落成
+	// 已过期票（exp = now+ttl），签发返回成功却每张票立刻不可消费——把
+	// 配置错误伪装成「票据被用掉/过期」。与随机源失败、容量满、绑定不完整
+	// 同一纪律：不生成 id、不写 Backend。
+	if ttl <= 0 {
+		return "", time.Time{}, fmt.Errorf("票据 TTL 必须为正（实得 %v），拒绝签发", ttl)
+	}
 	raw := make([]byte, idBytes)
 	if _, err := rand.Read(raw); err != nil {
 		return "", time.Time{}, fmt.Errorf("票据随机源不可用: %w", err)
