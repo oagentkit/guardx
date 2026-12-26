@@ -187,7 +187,19 @@ func (f *FSFence) resolveDegrade(abs string) (string, error) {
 					continue
 				}
 				cur = filepath.Join(cur, seg)
-				if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				fi, lerr := os.Lstat(cur)
+				if lerr != nil {
+					// Lstat 失败分支此前被当成普通名字文本拼回（guardx#282）：
+					// 权限拒绝（EACCES）/ ENOTDIR 等「存在但不可解析」的组件
+					// 既没解析也没判定，与注释「不可解析（权限）一律拒判」
+					// 相反。仅 ENOENT（尚不存在的尾段 = 写新文件的常态）可
+					// 按普通名字拼回；其余一律 fail-closed。
+					if errors.Is(lerr, os.ErrNotExist) {
+						continue
+					}
+					return "", errors.Wrap(ErrFenceInvalid, "sandbox: 路径尾段组件不可解析（权限/形态异常，拒判）: "+cur+": "+lerr.Error())
+				}
+				if fi.Mode()&os.ModeSymlink != 0 {
 					return "", errors.Wrap(ErrFenceInvalid, "sandbox: 路径尾段含符号链接（悬空/不可解析，拒判）: "+cur)
 				}
 			}
