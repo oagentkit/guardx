@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"reflect"
 
 	"github.com/oekit/pkg/errors"
 )
@@ -14,6 +15,21 @@ import (
 // 环境注入 stub 也只需要实现这一个方法。
 type Resolver interface {
 	LookupIP(ctx context.Context, network, host string) ([]net.IP, error)
+}
+
+// isNilResolver 报告解析器是否为 nil 或 typed-nil（接口非 nil、持有 nil 指针）。
+// 只判 r == nil 会放行 typed-nil，随后 r.LookupIP 在 nil 接收者上解引用 panic；
+// 按「没有注入解析器」落到 net.DefaultResolver 语义。
+func isNilResolver(r Resolver) bool {
+	if r == nil {
+		return true
+	}
+	rv := reflect.ValueOf(r)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // CheckResolving 校验完整 URL，域名解析后**全部解析结果逐个过 IP 策略**。
@@ -71,7 +87,7 @@ func CheckHostResolving(ctx context.Context, host string, p Policy, r Resolver) 
 		return nil, &BlockedError{Host: h, Reason: "exotic IPv4 字面量形态"}
 	}
 
-	if r == nil {
+	if isNilResolver(r) {
 		r = net.DefaultResolver
 	}
 	ips, err := r.LookupIP(ctx, "ip", h)

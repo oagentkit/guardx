@@ -46,6 +46,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"time"
 )
 
@@ -124,12 +125,27 @@ func NewWithClock(maxSize int, now func() time.Time) *Store {
 // 多副本宿主用它接自己的跨进程存储（DB / 协调后端）；Backend 的原子性契约
 // 与时间权威见 backend.go 文件头（Take 必须原子——多副本并发消费同一张票
 // 恰好一个赢；**过期判定只读存储时钟**）。
-// b 为 nil ⇒ 退化为进程内参考实现（DefaultMaxEntries）。
+// b 为 nil 或 typed-nil（接口非 nil、持有 nil 指针）⇒ 退化为进程内参考实现
+// （DefaultMaxEntries）。只判 b == nil 会放行 typed-nil，随后 Store 的每次
+// Put/Take/GC/Len 都在 nil 接收者上解引用 panic。
 func NewWithBackend(b Backend) *Store {
-	if b == nil {
+	if isNilBackend(b) {
 		b = NewMemoryBackend(DefaultMaxEntries)
 	}
 	return &Store{backend: b}
+}
+
+// isNilBackend 报告注入后端是否为 nil 或 typed-nil。
+func isNilBackend(b Backend) bool {
+	if b == nil {
+		return true
+	}
+	rv := reflect.ValueOf(b)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // Issue 签发一张票据：返回**票据 id** 与**过期时刻**。

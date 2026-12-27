@@ -86,6 +86,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -296,12 +297,26 @@ func isLoopbackSuffix(suffix string) bool {
 	return false
 }
 
-// lookupIP 统一解析入口：注入解析器优先，nil 回退 net.DefaultResolver。
+// lookupIP 统一解析入口：注入解析器优先，nil / typed-nil 回退 net.DefaultResolver。
 func lookupIP(ctx context.Context, host string, r URLResolver) ([]net.IP, error) {
-	if r != nil {
+	if !isNilResolver(r) {
 		return r.LookupIP(ctx, "ip", host)
 	}
 	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+// isNilResolver 报告注入解析器是否为 nil 或 typed-nil（接口非 nil、持有 nil 指针）。
+// 只判 r != nil 会放行 typed-nil，随后 r.LookupIP 在 nil 接收者上解引用 panic。
+func isNilResolver(r URLResolver) bool {
+	if r == nil {
+		return true
+	}
+	rv := reflect.ValueOf(r)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // emptyResolvedErr 解析结果为空时的统一判据（guardx#275）：校验层与拨号层
