@@ -84,7 +84,7 @@ func unwrapDispatchDepth(cmd string, depth int) []string {
 	out := make([]string, 0, len(segs)+2)
 	for _, seg := range segs {
 		out = append(out, seg)
-		if inner, ok := unwrapDispatchOne(seg); ok {
+		if inner, ok := unwrapDispatchOne(seg, depth); ok {
 			out = append(out, unwrapDispatchDepth(inner, depth+1)...)
 		}
 	}
@@ -217,7 +217,8 @@ var dispatchPrefixes = map[string]prefixProfile{
 	// 长形态值旗同样必须登记（guardx#286）：未登记旗的值会被误当内核候选，
 	// 派发器解包失败 ⇒ 内层脚本对 deny 规则不可见。
 	"env": {bools: setOf("-i", "-0"),
-		values: setOf("-u", "-S", "--split-string", "--unset", "-C", "--chdir")},
+		values: setOf("-u", "-S", "--split-string", "--unset", "-C", "--chdir"),
+		splits: setOf("-S", "--split-string")},
 	// sudo [-n -E -b -H -K -k -l -v -P -S -A -i -s] [-u USER] [-g GROUP]
 	// [-p PROMPT] [-C fd] … CMD —— 短旗与长形态值旗成对登记（#286）。
 	"sudo": {bools: setOf("-n", "-E", "-b", "-H", "-K", "-k", "-l", "-v", "-P", "-S", "-A", "-i", "-s"),
@@ -234,6 +235,10 @@ var dispatchPrefixes = map[string]prefixProfile{
 type prefixProfile struct {
 	bools  map[string]bool
 	values map[string]bool
+	// splits 是「值载荷本身即待执行命令行」的值旗（GNU env -S/--split-string）。
+	// 普通值旗的值为被跳过的一个参数；这类旗的载荷是「内核 + 参数」的命令行，
+	// 必须拆开继续解包——否则内层命令不进段面，deny 规则漏判（guardx#310）。
+	splits map[string]bool
 }
 
 func setOf(names ...string) map[string]bool {
@@ -250,7 +255,12 @@ var shellDispatchNames = setOf("sh", "bash", "zsh", "dash", "ksh")
 
 // unwrapDispatchOne 单段解包：前导赋值与前缀链剥到内核，内核是 eval 或 shell
 // 派发器时返回其脚本体（对称引号已剥）。非派发器形态返回 false——段原样保留。
-func unwrapDispatchOne(seg string) (string, bool) {
+// depth 是当前解包层数（与 unwrapDispatchDepth 同口径）：env -S 载荷侦察同样
+// 受 MaxDispatchDepth 约束，避免嵌套载荷绕过递归上限。
+func unwrapDispatchOne(seg string, depth int) (string, bool) {
+	if depth >= MaxDispatchDepth {
+		return "", false
+	}
 	toks := lexSegTokens(seg)
 	if len(toks) == 0 {
 		return "", false
@@ -273,6 +283,15 @@ func unwrapDispatchOne(seg string) (string, bool) {
 	// 剥到内核；链断（值旗悬空/内核不是派发器）即整段不解。
 	for {
 		if prof, isPrefix := dispatchPrefixes[dispatchName(tokText(i))]; isPrefix {
+			// env -S/--split-string：值载荷本身即待执行命令行（GNU env 语义）。
+			// 载荷可解成派发器形态时，把拼好的内层命令行作为解包结果返回，
+			// 由 unwrapDispatchDepth 在下一层继续拆（深度统一受 MaxDispatchDepth
+			// 约束）；解不成派发器则维持原样，退回既有 skipPrefixArgs 路径。
+			if payload, ok := splitFlagPayload(seg, toks, i+1, prof); ok {
+				if _, ok := unwrapDispatchOne(payload, depth+1); ok {
+					return payload, true
+				}
+			}
 			next, ok := skipPrefixArgs(seg, toks, i+1, prof)
 			if !ok {
 				return "", false
@@ -332,6 +351,135 @@ func skipPrefixArgs(seg string, toks []segTok, j int, prof prefixProfile) (int, 
 		}
 	}
 	return 0, false
+}
+
+// splitFlagPayload 从 j 起扫描前缀派发器自身的参数，寻找「值载荷即待执行
+// 命令行」的值旗（GNU env -S/--split-string，档案见 prefixProfile.splits）。
+//
+// 命中时返回拼好的内层命令行：值 token 先按外层 shell 语义还原成 env 实际收到
+// 的字符串（shellWordValue），再拼上 -S 之后剩余的 argv token（GNU env 把
+// -S 拆分结果与后续 argv 串接后 exec，形如 `env -S bash -c 'rm -rf /'`）。
+// 未命中（没有该旗、旗悬空、或先遇到内核候选）返回 false。
+func splitFlagPayload(seg string, toks []segTok, j int, prof prefixProfile) (string, bool) {
+	if len(prof.splits) == 0 {
+		return "", false
+	}
+	for j < len(toks) {
+		t := seg[toks[j].start:toks[j].end]
+		switch {
+		case t == "--":
+			return "", false
+		case strings.HasPrefix(t, "-") && len(t) > 1:
+			if prof.bools[t] {
+				j++
+				continue
+			}
+			if prof.splits[t] {
+				if j+1 >= len(toks) {
+					return "", false // 值旗悬空：内层载荷无从谈起
+				}
+				val := shellWordValue(seg[toks[j+1].start:toks[j+1].end])
+				return joinPayload(val, seg, toks, j+2), true
+			}
+			if prof.values[t] {
+				j += 2
+				continue
+			}
+			if val, ok := attachedSplitValue(t, prof); ok {
+				return joinPayload(val, seg, toks, j+1), true
+			}
+			j++
+			continue
+		case strings.Contains(t, "=") && isEnvAssign(t):
+			j++
+			continue
+		default:
+			return "", false // 已到内核候选：split 旗不在参数面内
+		}
+	}
+	return "", false
+}
+
+// attachedSplitValue 识别内联形态 `-S“载荷“ / `--split-string=载荷`。
+func attachedSplitValue(t string, prof prefixProfile) (string, bool) {
+	for flag := range prof.splits {
+		if strings.HasPrefix(flag, "--") {
+			if strings.HasPrefix(t, flag+"=") {
+				return shellWordValue(t[len(flag)+1:]), true
+			}
+			continue
+		}
+		if strings.HasPrefix(t, flag) && len(t) > len(flag) {
+			return shellWordValue(t[len(flag):]), true
+		}
+	}
+	return "", false
+}
+
+// joinPayload 拼出 env -S 实际执行的命令行：值按 shell 词法拆出的内容 + 其后
+// 剩余 argv 原样（保留引号分组，下一层词法才能把带空格的脚本当单一 token）。
+func joinPayload(value, seg string, toks []segTok, from int) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(value))
+	for k := from; k < len(toks); k++ {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(seg[toks[k].start:toks[k].end])
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// shellWordValue 把一个词元按外层 shell 语义还原成 argv 里的实际字符串：
+// 单引号内字面、双引号内反斜杠仅转义 \" \\ \$ \` 与续行、引号外反斜杠
+// 转义下一字符；引号本身剥掉（内层引号作为字符保留，交给下一层词法）。
+func shellWordValue(tok string) string {
+	var b strings.Builder
+	for i := 0; i < len(tok); {
+		switch tok[i] {
+		case '\'':
+			i++
+			for i < len(tok) && tok[i] != '\'' {
+				b.WriteByte(tok[i])
+				i++
+			}
+			if i < len(tok) {
+				i++
+			}
+		case '"':
+			i++
+			for i < len(tok) && tok[i] != '"' {
+				if tok[i] == '\\' && i+1 < len(tok) {
+					next := tok[i+1]
+					switch next {
+					case '"', '\\', '$', '`':
+						b.WriteByte(next)
+						i += 2
+						continue
+					case '\n':
+						i += 2
+						continue
+					}
+				}
+				b.WriteByte(tok[i])
+				i++
+			}
+			if i < len(tok) {
+				i++
+			}
+		case '\\':
+			if i+1 < len(tok) {
+				b.WriteByte(tok[i+1])
+				i += 2
+			} else {
+				i++
+			}
+		default:
+			b.WriteByte(tok[i])
+			i++
+		}
+	}
+	return b.String()
 }
 
 // unwrapShellC shell 派发器的脚本体定位：from 起
