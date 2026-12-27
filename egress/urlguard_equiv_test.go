@@ -69,14 +69,25 @@ var urlguardCorpus = []corpusEntry{
 	{"http://[::7f00:1]/", true, true, ""},        // ::/96 IPv4-compatible（#118 补齐）
 	{"http://[fec0::5]/", true, true, ""},         // site-local（#118 补齐）
 	{"http://[64:ff9b::7f00:1]/", true, true, ""}, // NAT64 内嵌回环
-	{"http://[64:ff9b:1::5]/", true, true, ""},    // NAT64 local-use
-	{"http://[2002::7f00:1]/", true, true, ""},    // 6to4 内嵌回环
-	{"http://[2001::7f00:1]/", true, true, ""},    // Teredo 内嵌回环
-	{"http://[2001:db8::1]/", true, true, ""},     // 文档段
-	{"http://[2001:2::1]/", true, true, ""},       // benchmark
-	{"http://[2001:10::1]/", true, true, ""},      // ORCHID
-	{"http://[2001:20::1]/", true, true, ""},      // ORCHID2
-	{"http://[100::1]/", true, true, ""},          // discard-only
+	// IPv4-translated（::ffff:0:0:0/96，RFC 2765）内嵌私网/回环/元数据——egress
+	// 经 unwrapTranslated 还原后阻断（guardx#308）；urlguard 侧同根因未修
+	// （oekit/pkg#919），暂登记已知差异，urlguard 修复后移入一致区。
+	{"http://[::ffff:0:127.0.0.1]/", true, false,
+		"urlguard 侧未覆盖 IPv4-translated 段（oekit/pkg#919 同根因待修）；egress 已还原内嵌 IPv4 阻断"},
+	{"http://[::ffff:0:10.0.0.1]/", true, false,
+		"同上：urlguard 未覆盖 IPv4-translated（oekit/pkg#919）"},
+	{"http://[::ffff:0:169.254.169.254]/", true, false,
+		"同上：urlguard 未覆盖 IPv4-translated（oekit/pkg#919）"},
+	{"http://[::ffff:0:100.64.0.1]/", true, false,
+		"同上：urlguard 未覆盖 IPv4-translated（oekit/pkg#919）"},
+	{"http://[64:ff9b:1::5]/", true, true, ""}, // NAT64 local-use
+	{"http://[2002::7f00:1]/", true, true, ""}, // 6to4 内嵌回环
+	{"http://[2001::7f00:1]/", true, true, ""}, // Teredo 内嵌回环
+	{"http://[2001:db8::1]/", true, true, ""},  // 文档段
+	{"http://[2001:2::1]/", true, true, ""},    // benchmark
+	{"http://[2001:10::1]/", true, true, ""},   // ORCHID
+	{"http://[2001:20::1]/", true, true, ""},   // ORCHID2
+	{"http://[100::1]/", true, true, ""},       // discard-only
 
 	// ── exotic IPv4 字面量（宽松解析器会当地址）──
 	{"http://0177.0.0.1/", true, true, ""},
