@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"net/netip"
 	"testing"
 
 	"github.com/oekit/pkg/urlguard"
@@ -17,6 +18,10 @@ import (
 //
 // 段表比对发现的既有分叉已在 egress 侧补齐：::/96（IPv4-compatible）与
 // fec0::/10（site-local）——见 ipv6SpecialUse 的注释。
+//
+// 手写语料只覆盖已登记条目，拦不住「任一侧新增段」的漂移（guardx#331）：
+// TestURLGuardBlockedCIDRSpecsDerivedEquivalence 从 urlguard.BlockedCIDRSpecs()
+// （跨仓单源）逐段派生取样 URL 比对，urlguard 侧加段时本仓 CI 即红。
 
 // corpusEntry wantEgress / wantGuard 记的是**实际钉住**的结论（blocked=true）。
 // 两边结论不一致的条目必须写 diffWhy（进已知差异表的凭据，缺了测试就红）。
@@ -84,6 +89,9 @@ var urlguardCorpus = []corpusEntry{
 	{"http://[2001:10::1]/", true, true, ""},   // ORCHID
 	{"http://[2001:20::1]/", true, true, ""},   // ORCHID2
 	{"http://[100::1]/", true, true, ""},       // discard-only
+	{"http://[3fff::1]/", true, true, ""},      // 文档段（RFC 9637；pkg#297，guardx#331 补齐）
+	{"http://[5f00::1]/", true, true, ""},      // SRv6 SID（RFC 9602；pkg#297，guardx#331 补齐）
+	{"http://[100:0:0:1::1]/", true, true, ""}, // dummy prefix（RFC 9780；pkg#297，guardx#331 补齐）
 
 	// ── exotic IPv4 字面量（宽松解析器会当地址）──
 	{"http://0177.0.0.1/", true, true, ""},
@@ -148,6 +156,75 @@ func TestURLGuardVerdictEquivalence(t *testing.T) {
 			t.Errorf("两套判定对 %q 结论不同（egress=%v urlguard=%v）却未登记已知差异（diffWhy 为空）", ce.url, egressBlocked, guardBlocked)
 		}
 	}
+}
+
+// TestURLGuardBlockedCIDRSpecsDerivedEquivalence 从 urlguard.BlockedCIDRSpecs()
+// 派生语料（guardx#331）：对单源清单的每个段取网络地址、第二个地址、末地址
+// 三个取样点拼成字面量 URL，断言 egress 与 urlguard **两边都阻断**且结论一致。
+// 手工语料对「一侧新增一个清单里没有的段」是盲的——这里直接消费单源清单，
+// urlguard 加段（如 pkg#297 的 3fff::/20、5f00::/16、100:0:0:1::/64）时
+// egress 若没跟上，本测试即红。取样地址均为字面量层输入，不涉及 DNS。
+func TestURLGuardBlockedCIDRSpecsDerivedEquivalence(t *testing.T) {
+	g, err := urlguard.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range urlguard.BlockedCIDRSpecs() {
+		p, err := netip.ParsePrefix(spec)
+		if err != nil {
+			t.Fatalf("urlguard.BlockedCIDRSpecs() 返回非法前缀 %q: %v", spec, err)
+		}
+		samples := []netip.Addr{
+			p.Masked().Addr(),   // 网络地址
+			nextAddrInPrefix(p), // 第二个地址
+			lastAddrInPrefix(p), // 末地址
+		}
+		for _, a := range samples {
+			u := "http://" + a.String() + "/"
+			if a.Is6() {
+				u = "http://[" + a.String() + "]/"
+			}
+			egressBlocked := Check(u) != nil
+			guardBlocked := g.CheckURL(u) != nil
+			if !egressBlocked {
+				t.Errorf("段 %s 取样 %s（%s）：urlguard 阻断、egress 放行——egress 段表缺项", spec, a, u)
+			}
+			if !guardBlocked {
+				t.Errorf("段 %s 取样 %s（%s）：urlguard 自身放行（BlockedCIDRSpecs 承诺阻断）", spec, a, u)
+			}
+			if egressBlocked != guardBlocked {
+				t.Errorf("段 %s 取样 %s（%s）：egress=%v urlguard=%v 结论不一致", spec, a, u, egressBlocked, guardBlocked)
+			}
+		}
+	}
+}
+
+// nextAddrInPrefix 返回前缀内网络地址的下一个地址；/128 无下一个地址时返回网络地址。
+func nextAddrInPrefix(p netip.Prefix) netip.Addr {
+	netAddr := p.Masked().Addr()
+	next := netAddr.Next()
+	if !next.IsValid() || !p.Contains(next) {
+		return netAddr
+	}
+	return next
+}
+
+// lastAddrInPrefix 返回前缀内末地址（主机位全 1）。
+func lastAddrInPrefix(p netip.Prefix) netip.Addr {
+	netAddr := p.Masked().Addr()
+	bits := p.Bits()
+	if netAddr.Is4() {
+		b := netAddr.As4()
+		for i := bits; i < 32; i++ {
+			b[i/8] |= 1 << (7 - uint(i%8))
+		}
+		return netip.AddrFrom4(b)
+	}
+	b := netAddr.As16()
+	for i := bits; i < 128; i++ {
+		b[i/8] |= 1 << (7 - uint(i%8))
+	}
+	return netip.AddrFrom16(b)
 }
 
 // TestURLGuardCorpusKnownDiffs Documented 已知差异表不允许静默消失或扩容：

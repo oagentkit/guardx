@@ -318,6 +318,12 @@ func ipv4Policy(a netip.Addr, p Policy) string {
 // 已废弃——::127.0.0.1 即回环的 IPv6 写法，属 4in6 同族的经典逃逸路径）与
 // fec0::/10（site-local，RFC 3879 已废弃但企业网历史在用）由 urlguard 语料
 // 比对发现本表缺段后补齐。
+//
+// 3fff::/20（RFC 9637 文档段）、5f00::/16（RFC 9602 SRv6 SID）、
+// 100:0:0:1::/64（RFC 9780 dummy prefix）是 oekit/pkg#297 给 urlguard 新增的
+// 三段（guardx#331）：本表此前缺项，静态语料也看不到「一侧加段」。现由
+// urlguard_equiv_test.go 的 TestURLGuardBlockedCIDRSpecsDerivedEquivalence
+// 从 urlguard.BlockedCIDRSpecs() 逐段取样校验——urlguard 再增段时 CI 即红。
 var ipv6SpecialUse = []netip.Prefix{
 	netip.MustParsePrefix("::/96"),           // IPv4-compatible（::127.0.0.1 即回环的 IPv6 写法；RFC 4291 已废弃）
 	netip.MustParsePrefix("::ffff:0:0:0/96"), // IPv4-translated（RFC 2765；guardx#308，正常路径已在 unwrapTranslated 还原）
@@ -330,6 +336,9 @@ var ipv6SpecialUse = []netip.Prefix{
 	netip.MustParsePrefix("2001:db8::/32"),   // 文档段
 	netip.MustParsePrefix("2002::/16"),       // 6to4
 	netip.MustParsePrefix("2001:0::/32"),     // Teredo
+	netip.MustParsePrefix("3fff::/20"),       // 文档段（RFC 9637；pkg#297，guardx#331）
+	netip.MustParsePrefix("5f00::/16"),       // SRv6 SID（RFC 9602；pkg#297，guardx#331）
+	netip.MustParsePrefix("100:0:0:1::/64"),  // dummy prefix（RFC 9780；pkg#297，guardx#331）
 }
 
 func ipv6Policy(a netip.Addr, p Policy) string {
