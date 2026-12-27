@@ -206,12 +206,19 @@ func lexSegTokens(s string) []segTok {
 	return toks
 }
 
-// dispatchPrefixes 前缀派发器档案：env/sudo/nohup/setsid 自身
-// 不执行内核、只修饰执行环境，剥壳只为**定位内核位置**——与只读表的 Wrapper
-// 剥壳（stripWrapper，判定语义）无关。values 是吃一个独立参数的旗（内联
-// `--flag=v` 形态天然自包含）；未登记旗的值归属不猜：略过旗 token 继续扫，
-// 内核候选必须命中派发器形态才解包——定位歪了
-// 只会"不解包"（原样保留，保守侧），不会错位解包。
+// dispatchPrefixes 前缀派发器档案：自身不执行内核、只修饰/转发执行环境，
+// 剥壳只为**定位内核位置**——与只读表的 Wrapper 剥壳（stripWrapper，判定
+// 语义）无关。values 是吃一个独立参数的旗（内联 `--flag=v` 形态天然自包含）；
+// 未登记旗的值归属不猜：略过旗 token 继续扫。
+//
+// 内核不是派发器（普通命令）时，只要前缀链/前导赋值确实被剥过，就把
+// 「内核 token 起到段尾」追加为内层段（#318）——此前只在「内核又是派发器」
+// 时产出内层段，`sudo rm -rf /`、`env rm -rf /`、`FOO=1 rm -rf /` 对 deny 前缀
+// 规则整体失配（漏放方向；deny 规则 `rm -rf:*` 看不到 rm 段）。
+//
+// 清单天然收不齐（#320）：透传前缀（timeout/nice/…）与多调用二进制
+// （busybox/docker exec/kubectl exec）按各自参数档案登记；未登记的形态仍走
+// 「解不开原样保留」，缺失方向由审计 issue 持续补齐。
 var dispatchPrefixes = map[string]prefixProfile{
 	// env [-i] [-0] [-u NAME] [-S CMD] [-C DIR] [KEY=VAL…] CMD
 	// 长形态值旗同样必须登记（guardx#286）：未登记旗的值会被误当内核候选，
@@ -229,6 +236,72 @@ var dispatchPrefixes = map[string]prefixProfile{
 	"nohup": {bools: setOf("--append")},
 	// setsid [-c -e -f -s -w] CMD
 	"setsid": {bools: setOf("-c", "-e", "-f", "-s", "-w", "--ctty", "--exec", "--fork", "--session", "--wait")},
+	// busybox APPLET …（多调用二进制，guardx#320）：applet 即内核候选；
+	// busybox sh -c … 走 shell 派发，busybox rm … 走普通内核段（#318）。
+	"busybox": {},
+	// timeout [OPTION] DURATION COMMAND …：DURATION 是位置操作数。
+	"timeout": {bools: setOf("--preserve-status", "--foreground", "-v", "--verbose"),
+		values: setOf("-k", "--kill-after", "-s", "--signal"), operands: 1},
+	// nice [OPTION] [COMMAND …]：无位置操作数。
+	"nice": {values: setOf("-n", "--adjustment")},
+	// stdbuf OPTION… COMMAND（-oL 这类内联簇按未登记旗略过，其后即内核）。
+	"stdbuf": {values: setOf("-i", "-o", "-e", "--input", "--output", "--error")},
+	// flock [OPTION] FILE COMMAND …：FILE 是位置操作数；-c/--command 的值即命令串。
+	"flock": {bools: setOf("-s", "--shared", "-x", "--exclusive", "-n", "--nb", "-u", "--unlock", "-o", "--close", "--verbose"),
+		values: setOf("-w", "--wait", "-E", "--conflict-exit-code"), cmds: setOf("-c", "--command"), operands: 1},
+	// taskset [OPTION] MASK COMMAND：-c CPU_LIST 列出 CPU（此时无 MASK 操作数）；
+	// -p 只改既有进程亲和性、不执行内核（lookup）。
+	"taskset": {bools: setOf("-a", "--all-tasks"), values: setOf("-c", "--cpu-list"),
+		lookup: setOf("-p", "--pid")},
+	// ionice [OPTION] COMMAND …
+	"ionice": {bools: setOf("-t", "--ignore"), values: setOf("-c", "--class", "-n", "--classdata")},
+	// time [-p] [-o FILE] COMMAND …（含 /usr/bin/time：dispatchName 取 basename）。
+	"time": {bools: setOf("-p", "-v", "--verbose", "-a", "--append"), values: setOf("-o", "--output", "-f", "--format")},
+	// chroot [OPTION] NEWROOT COMMAND …：NEWROOT 是位置操作数。
+	"chroot": {values: setOf("--userspec", "--groups"), operands: 1},
+	// unshare [OPTION] [PROGRAM …]：布尔旗覆盖常见命名空间开关（未登记旗按单 token 略过）。
+	"unshare": {bools: setOf("-m", "--mount", "-u", "--uts", "-i", "--ipc", "-n", "--net", "-p", "--pid",
+		"-U", "--user", "-C", "--cgroup", "-T", "--time", "-f", "--fork", "-r", "--map-root-user",
+		"--mount-proc"), values: setOf("-S", "--setgroups", "--map-user", "--map-group", "--map-users", "--map-groups", "--propagation")},
+	// watch [OPTION] COMMAND …
+	"watch": {bools: setOf("-d", "--differences", "-t", "--no-title", "-x", "--exec", "-e", "--errexit",
+		"-c", "--color", "-p", "--precise", "-g", "--chgexit"), values: setOf("-n", "--interval")},
+	// script [OPTION] [FILE]：-c/--command 的值即待执行脚本（cmds）；-qec 这类
+	// 选项簇按未登记旗略过，其后引号包裹的脚本 token 由「引号整 token 脱壳」接手。
+	"script": {bools: setOf("-a", "--append", "-e", "--return", "-f", "--flush", "-q", "--quiet"),
+		cmds: setOf("-c", "--command"), values: setOf("-o", "--output", "--logging-format", "-I", "-O", "-B", "-T", "-m")},
+	// su [OPTION] [-] [USER [ARG…]]：-c 的值即待执行命令（cmds）；USER 是位置操作数。
+	"su": {bools: setOf("-", "-l", "--login", "-m", "-p", "--preserve-environment", "-f", "--fast"),
+		values: setOf("-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment"),
+		cmds:   setOf("-c", "--command", "--session-command"), operands: 1},
+	// doas [-LnsSv] [-C config] [-u user] COMMAND …
+	"doas": {bools: setOf("-L", "-n", "-s", "-S", "-v"), values: setOf("-C", "-u")},
+	// ssh [OPTION] DESTINATION [COMMAND …]：destination 是位置操作数。
+	"ssh": {bools: setOf("-4", "-6", "-A", "-a", "-C", "-f", "-G", "-g", "-K", "-k", "-N", "-n", "-q",
+		"-s", "-T", "-t", "-V", "-v", "-x", "-X", "-Y", "-y"),
+		values: setOf("-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m",
+			"-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"), operands: 1},
+	// parallel [OPTION] COMMAND …：-j/--jobs 等值旗常见，--bar 是布尔旗。
+	"parallel": {bools: setOf("--bar"), values: setOf("-j", "--jobs", "--load", "-S", "--sshlogin", "--joblog")},
+	// setarch [OPTION] [ARCH] COMMAND …（列出的 --addr-no-randomize 是布尔旗）。
+	"setarch": {bools: setOf("-R", "--addr-no-randomize", "-L", "--addr-compat-layout", "-B", "--32bit", "-F", "--fq")},
+	// exec [-cl] [-a name] COMMAND …（shell 内建前缀，guardx#321）。
+	"exec": {bools: setOf("-c", "-l"), values: setOf("-a")},
+	// command [-p] COMMAND …：-v/-V 只查询、不执行（lookup，不解包）。
+	"command": {bools: setOf("-p"), lookup: setOf("-v", "-V")},
+	// docker 全局选项 → 子命令：只认 exec（容器内执行）；其他子命令不是
+	// shell 命令（docker rm 不是 rm），不得按透传前缀解包。
+	"docker": {bools: setOf("--tls", "--tlsverify"),
+		values: setOf("-H", "--host", "--context", "-c", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"),
+		sub: map[string]prefixProfile{"exec": {operands: 1,
+			bools:  setOf("-i", "--interactive", "-t", "--tty", "-d", "--detach", "--privileged", "-P", "--publish-all"),
+			values: setOf("-e", "--env", "-u", "--user", "-w", "--workdir", "--name", "--env-file", "--network", "--entrypoint", "-v", "--volume", "--mount", "--platform")}}},
+	// kubectl 全局选项 → 子命令 exec：POD 是位置操作数，-- 之后是容器内命令。
+	"kubectl": {values: setOf("-n", "--namespace", "--context", "--kubeconfig", "-s", "--server", "--cluster",
+		"--user", "--token", "--as", "--as-group"),
+		sub: map[string]prefixProfile{"exec": {operands: 1,
+			bools:  setOf("-i", "--stdin", "-t", "--tty", "-q", "--quiet"),
+			values: setOf("-c", "--container", "-f", "--filename", "--pod-running-timeout")}}},
 }
 
 // prefixProfile 前缀派发器的参数档案（见 dispatchPrefixes）。
@@ -239,6 +312,20 @@ type prefixProfile struct {
 	// 普通值旗的值为被跳过的一个参数；这类旗的载荷是「内核 + 参数」的命令行，
 	// 必须拆开继续解包——否则内层命令不进段面，deny 规则漏判（guardx#310）。
 	splits map[string]bool
+	// cmds 是「值本身就是一段脚本 / 命令串」的值旗（su -c、script -c）：
+	// 与 splits 不同，载荷无需再是派发器形态——值整体（脱壳后）就是待执行命令。
+	cmds map[string]bool
+	// operands 是内核之前的**位置操作数**个数（timeout 的 DURATION、chroot 的
+	// NEWROOT、flock 的锁文件、docker exec 的 CONTAINER、ssh 的 destination…）。
+	// 值旗/布尔旗不计数；-- 之后仍按此数跳过（跳过的是操作数不是选项）。
+	operands int
+	// lookup 是「只做查询、不执行内核」的旗（command -v/-V、taskset -p）：
+	// 出现任一即整段不解包（把查询结果当执行段会误拦）。
+	lookup map[string]bool
+	// sub 是多调用命令的子命令档案（docker exec / kubectl exec）：顶层 profile
+	// 只解析全局选项，首个非选项 token 必须是此处登记的子命令，否则不解包
+	// （docker rm 不是 shell rm，不能按透传前缀处理）。
+	sub map[string]prefixProfile
 }
 
 func setOf(names ...string) map[string]bool {
@@ -249,17 +336,26 @@ func setOf(names ...string) map[string]bool {
 	return m
 }
 
-// shellDispatchNames shell 派发器族：内核
-// 是 `[path/]sh|bash|zsh|dash|ksh` 时按含 c 的选项簇定位脚本体。
-var shellDispatchNames = setOf("sh", "bash", "zsh", "dash", "ksh")
+// shellDispatchNames shell 派发器族：内核是 `[path/]sh|bash|zsh|dash|ksh|fish|ash|csh|tcsh|mksh`
+// 时按含 c 的选项簇定位脚本体（guardx#320：清单外的 shell 成员此前整族漏解）。
+var shellDispatchNames = setOf("sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh", "mksh")
 
-// unwrapDispatchOne 单段解包：前导赋值与前缀链剥到内核，内核是 eval 或 shell
-// 派发器时返回其脚本体（对称引号已剥）。非派发器形态返回 false——段原样保留。
+// unwrapDispatchOne 单段解包：段首保留字/结构符号剥离（#319）→ 前导赋值与前缀
+// 链剥到内核 → 内核是 eval / trap / shell 派发器时返回其脚本体，否则把内核
+// 起到段尾作为追加段返回（#318/#321：前缀链/命令名归一后普通内核也成段）。
 // depth 是当前解包层数（与 unwrapDispatchDepth 同口径）：env -S 载荷侦察同样
 // 受 MaxDispatchDepth 约束，避免嵌套载荷绕过递归上限。
 func unwrapDispatchOne(seg string, depth int) (string, bool) {
 	if depth >= MaxDispatchDepth {
 		return "", false
+	}
+	// 段首 shell 保留字/结构符号（then/do/!/( /{/function …）：剥一层把剩余
+	// 命令文本作为追加段返回，由下一层继续解包（guardx#319）。
+	if rest, changed := stripLeadingSyntax(seg); changed {
+		if rest == "" {
+			return "", false
+		}
+		return rest, true
 	}
 	toks := lexSegTokens(seg)
 	if len(toks) == 0 {
@@ -279,29 +375,37 @@ func unwrapDispatchOne(seg string, depth int) (string, bool) {
 	if i >= len(toks) {
 		return "", false
 	}
-	// 前缀派发器链：env/sudo/nohup/setsid 可叠（sudo env bash -c …），逐层
-	// 剥到内核；链断（值旗悬空/内核不是派发器）即整段不解。
+	// 前缀派发器链：env/sudo/nohup/setsid/timeout/docker exec … 可叠，逐层
+	// 剥到内核；链断（值旗悬空/子命令未登记）即整段不解。
 	for {
-		if prof, isPrefix := dispatchPrefixes[dispatchName(tokText(i))]; isPrefix {
-			// env -S/--split-string：值载荷本身即待执行命令行（GNU env 语义）。
-			// 载荷可解成派发器形态时，把拼好的内层命令行作为解包结果返回，
-			// 由 unwrapDispatchDepth 在下一层继续拆（深度统一受 MaxDispatchDepth
-			// 约束）；解不成派发器则维持原样，退回既有 skipPrefixArgs 路径。
-			if payload, ok := splitFlagPayload(seg, toks, i+1, prof); ok {
-				if _, ok := unwrapDispatchOne(payload, depth+1); ok {
-					return payload, true
-				}
-			}
-			next, ok := skipPrefixArgs(seg, toks, i+1, prof)
-			if !ok {
-				return "", false
-			}
-			i = next
-			continue
+		prof, start, ok := resolvePrefixProfile(seg, toks, i)
+		if !ok {
+			break
 		}
-		break
+		// 只查询不执行的旗（command -v/-V、taskset -p）：不产出执行段。
+		if prefixHasLookup(seg, toks, start, prof) {
+			return "", false
+		}
+		// 命令值旗（su -c / script -c）：值整体即待执行命令。
+		if payload, ok := cmdFlagPayload(seg, toks, start, prof); ok {
+			return payload, true
+		}
+		// env -S/--split-string：值载荷本身即待执行命令行（GNU env 语义）。
+		// 载荷可解成派发器形态时，把拼好的内层命令行作为解包结果返回；
+		// 解不成派发器则维持原样，退回既有 skipPrefixArgs 路径。
+		if payload, ok := splitFlagPayload(seg, toks, start, prof); ok {
+			if _, ok := unwrapDispatchOne(payload, depth+1); ok {
+				return payload, true
+			}
+		}
+		next, ok := skipPrefixArgs(seg, toks, start, prof)
+		if !ok {
+			return "", false
+		}
+		i = next
 	}
-	switch name := dispatchName(tokText(i)); {
+	name := dispatchName(tokText(i))
+	switch {
 	case name == "eval":
 		if i+1 >= len(toks) {
 			return "", false // eval 无操作数
@@ -311,25 +415,90 @@ func unwrapDispatchOne(seg string, depth int) (string, bool) {
 			return "", false
 		}
 		return trimSymmetricQuotes(inner), true
+	case name == "trap":
+		return unwrapTrap(seg, toks, i+1)
 	case shellDispatchNames[name]:
-		return unwrapShellC(seg, toks, i+1)
+		if script, ok := unwrapShellC(seg, toks, i+1); ok {
+			return script, true
+		}
+		// 无含 c 选项簇的 shell 调用不是 -c 派发，落到普通内核面
+		// （前缀链被剥过时仍产出内核段）。
+	}
+	// 内核是普通命令（或未命中 -c 的 shell）：前导赋值/前缀链剥过（i>0），
+	// 或命令名经脱壳/路径/大小写归一与原 token 不同（#318/#321）⇒ 把内核起
+	// 到段尾追加为内层段。原 token 已是规范命令名时返回 false（不制造重复段）。
+	rawKernel := tokText(i)
+	word := shellWordValue(rawKernel)
+	if strings.ContainsAny(word, " \t\n") {
+		// 整 token 脱壳后含空白：这是脚本/命令串而不是单个命令名
+		// （watch 'rm -rf /'、ssh host 'rm'、script -qec 'rm'）。
+		if script := strings.TrimSpace(word); script != "" {
+			return script, true
+		}
+		return "", false
+	}
+	// URL（含 ://）不是命令路径：不得按 basename 归一（否则 https://x/y?a=1
+	// 会被拆出 ?a=1 伪段，破坏既有拆段形态表）。
+	if strings.Contains(word, "://") {
+		return "", false
+	}
+	norm := normalizeCommandWord(word)
+	if norm == "" {
+		return "", false
+	}
+	// 只在前缀链被剥过（i>0）、命令名被引号/转义改写（word != rawKernel）、
+	// 或命令词是路径形态（/bin/rm、./rm）时追加归一内核段；原文已是规范名
+	// （rm …）不制造重复段。
+	if i > 0 || word != rawKernel || strings.Contains(word, "/") {
+		return strings.TrimSpace(norm + seg[toks[i].end:]), true
 	}
 	return "", false
 }
 
-// skipPrefixArgs 从 j 起跳过前缀派发器自身的参数面（旗 / KEY=VAL 赋值），
-// 返回内核候选下标。值旗悬空或纯前缀无内核（env 裸跑=打印环境）返回 false。
+// resolvePrefixProfile 定位 i 处的前缀派发器档案并返回其参数起点。
+// 多调用命令（docker / kubectl）先按顶层档案解析全局选项，首个非选项 token
+// 必须是 sub 里登记的子命令（如 exec）；未登记子命令返回 false——docker rm
+// 不是 shell 的 rm，不得按透传前缀产出内核段。
+func resolvePrefixProfile(seg string, toks []segTok, i int) (prefixProfile, int, bool) {
+	tokText := func(k int) string { return seg[toks[k].start:toks[k].end] }
+	prof, ok := dispatchPrefixes[dispatchName(tokText(i))]
+	if !ok {
+		return prefixProfile{}, 0, false
+	}
+	start := i + 1
+	for len(prof.sub) > 0 {
+		idx, ok := skipPrefixArgs(seg, toks, start, prof)
+		if !ok {
+			return prefixProfile{}, 0, false
+		}
+		sub, ok := prof.sub[dispatchName(tokText(idx))]
+		if !ok {
+			return prefixProfile{}, 0, false
+		}
+		prof = sub
+		start = idx + 1
+	}
+	return prof, start, true
+}
+
+// skipPrefixArgs 从 j 起跳过前缀派发器自身的参数面（旗 / KEY=VAL 赋值 /
+// 位置操作数），返回内核候选下标。值旗悬空或纯前缀无内核（env 裸跑=打印
+// 环境）返回 false。
+//
+// -- 之后不再解析旗（noFlags），但位置操作数照样按 prof.operands 跳过：
+// kubectl exec POD -- COMMAND 的 POD 在 -- 之前，而 docker exec -- POD CMD
+// 的 POD 在 -- 之后，两种都要落到 COMMAND。
 func skipPrefixArgs(seg string, toks []segTok, j int, prof prefixProfile) (int, bool) {
+	operands := prof.operands
+	noFlags := false
 	for j < len(toks) {
 		t := seg[toks[j].start:toks[j].end]
-		switch {
-		case t == "--": // 选项终止符：其后首个 token 即内核候选
+		if !noFlags && t == "--" {
+			noFlags = true
 			j++
-			if j >= len(toks) {
-				return 0, false
-			}
-			return j, true
-		case strings.HasPrefix(t, "-") && len(t) > 1:
+			continue
+		}
+		if !noFlags && strings.HasPrefix(t, "-") && len(t) > 1 {
 			if prof.bools[t] {
 				j++
 				continue
@@ -341,16 +510,319 @@ func skipPrefixArgs(seg string, toks []segTok, j int, prof prefixProfile) (int, 
 				j += 2
 				continue
 			}
-			j++ // 未登记旗：值归属不猜，略过旗本身继续扫
+			j++ // 未登记旗（含内联值簇 / --flag=v）：略过旗本身继续扫
 			continue
-		case strings.Contains(t, "=") && isEnvAssign(t):
+		}
+		if !noFlags && strings.Contains(t, "=") && isEnvAssign(t) {
 			j++ // 前缀自带的环境赋值（env FOO=1 bash …）
 			continue
-		default:
-			return j, true
 		}
+		if operands > 0 {
+			operands--
+			j++
+			continue
+		}
+		return j, true
 	}
 	return 0, false
+}
+
+// prefixHasLookup 扫描前缀参数面，报告是否出现「只查询不执行内核」的旗
+// （command -v/-V、taskset -p）。出现即整段不解包：把查询结果当执行段会误拦。
+func prefixHasLookup(seg string, toks []segTok, j int, prof prefixProfile) bool {
+	if len(prof.lookup) == 0 {
+		return false
+	}
+	operands := prof.operands
+	noFlags := false
+	for j < len(toks) {
+		t := seg[toks[j].start:toks[j].end]
+		if !noFlags && t == "--" {
+			noFlags = true
+			j++
+			continue
+		}
+		if !noFlags && strings.HasPrefix(t, "-") && len(t) > 1 {
+			if prof.lookup[t] {
+				return true
+			}
+			if prof.bools[t] {
+				j++
+				continue
+			}
+			if prof.values[t] {
+				j += 2
+				continue
+			}
+			j++
+			continue
+		}
+		if !noFlags && strings.Contains(t, "=") && isEnvAssign(t) {
+			j++
+			continue
+		}
+		if operands > 0 {
+			operands--
+			j++
+			continue
+		}
+		return false // 已到内核候选：之后不再有前缀旗
+	}
+	return false
+}
+
+// cmdFlagPayload 扫描前缀参数面，寻找「值本身就是待执行命令串」的值旗
+// （su -c / script -c，档案见 prefixProfile.cmds），返回脱壳后的命令串。
+// 与 splits 不同：载荷无需再是派发器形态——值本身就是脚本/命令。
+func cmdFlagPayload(seg string, toks []segTok, j int, prof prefixProfile) (string, bool) {
+	if len(prof.cmds) == 0 {
+		return "", false
+	}
+	operands := prof.operands
+	noFlags := false
+	for j < len(toks) {
+		t := seg[toks[j].start:toks[j].end]
+		if !noFlags && t == "--" {
+			return "", false
+		}
+		if !noFlags && strings.HasPrefix(t, "-") && len(t) > 1 {
+			if prof.bools[t] {
+				j++
+				continue
+			}
+			if prof.cmds[t] {
+				if j+1 >= len(toks) {
+					return "", false
+				}
+				if val := strings.TrimSpace(shellWordValue(seg[toks[j+1].start:toks[j+1].end])); val != "" {
+					return val, true
+				}
+				return "", false
+			}
+			if val, ok := attachedCmdValue(t, prof); ok {
+				if val = strings.TrimSpace(val); val != "" {
+					return val, true
+				}
+				return "", false
+			}
+			if prof.values[t] {
+				j += 2
+				continue
+			}
+			j++
+			continue
+		}
+		if !noFlags && strings.Contains(t, "=") && isEnvAssign(t) {
+			j++
+			continue
+		}
+		if operands > 0 {
+			operands--
+			j++
+			continue
+		}
+		return "", false
+	}
+	return "", false
+}
+
+// attachedCmdValue 识别内联形态 `-c…`（短旗紧贴值）与 `--command=…`。
+func attachedCmdValue(t string, prof prefixProfile) (string, bool) {
+	for flag := range prof.cmds {
+		if strings.HasPrefix(flag, "--") {
+			if strings.HasPrefix(t, flag+"=") {
+				return shellWordValue(t[len(flag)+1:]), true
+			}
+			continue
+		}
+		if !strings.HasPrefix(t, "--") && strings.HasPrefix(t, flag) && len(t) > len(flag) {
+			return shellWordValue(t[len(flag):]), true
+		}
+	}
+	return "", false
+}
+
+// unwrapTrap 提取 trap 的脚本体（guardx#320）：trap [-lp] [--] SCRIPT SIGNAL…
+// 首个非旗操作数即运行期求值执行的命令串（与 eval 同构）。
+func unwrapTrap(seg string, toks []segTok, j int) (string, bool) {
+	for j < len(toks) {
+		t := seg[toks[j].start:toks[j].end]
+		if t == "--" {
+			j++
+			break
+		}
+		if strings.HasPrefix(t, "-") && len(t) > 1 {
+			j++ // -p / -l / -lp 查询/列出模式：无脚本体
+			continue
+		}
+		break
+	}
+	if j >= len(toks) {
+		return "", false
+	}
+	script := strings.TrimSpace(shellWordValue(seg[toks[j].start:toks[j].end]))
+	if script == "" || script == "-" {
+		return "", false // 空串 / "-"（复位 trap）不是可执行脚本体
+	}
+	return script, true
+}
+
+// shellReservedPrefixes 段首一元保留字（guardx#319）：其后即真实命令。
+var shellReservedPrefixes = setOf("then", "do", "else", "elif", "if", "while", "until", "!", "coproc")
+
+// stripLeadingSyntax 剥离段首 shell 保留字与结构符号（guardx#319）：
+//   - 结构开符号 `(` / `{`（可紧贴命令：(rm …)）及其尾部配对闭符号；
+//   - 一元保留字 then / do / else / elif / if / while / until / ! / coproc；
+//   - 函数头 function NAME [()] 与 NAME()（其后 `{` 由下一轮剥）；
+//   - case … in PATTERN) 的 clause 头（取第一个非引号 `)` 之后）。
+//
+// 只剥**原文未加引号/转义**的保留字（"then" 是命令名不是关键字）。返回剥后
+// 剩余文本与是否发生剥离；解不动时原样返回 changed=false。
+func stripLeadingSyntax(seg string) (string, bool) {
+	cur := strings.TrimSpace(seg)
+	changed := false
+	for {
+		if cur == "" {
+			return "", false
+		}
+		if cur[0] == '(' || cur[0] == '{' {
+			closeCh := byte(')')
+			if cur[0] == '{' {
+				closeCh = '}'
+			}
+			cur = strings.TrimSpace(cur[1:])
+			if strings.HasSuffix(cur, string(closeCh)) {
+				cur = strings.TrimSpace(cur[:len(cur)-1])
+			}
+			changed = true
+			continue
+		}
+		toks := lexSegTokens(cur)
+		if len(toks) == 0 {
+			return "", false
+		}
+		first := cur[toks[0].start:toks[0].end]
+		if strings.ContainsAny(first, "'\"\\") {
+			break
+		}
+		lower := strings.ToLower(first)
+		if lower == "function" {
+			if len(toks) < 2 {
+				return "", false
+			}
+			// 剥掉名字 token（可能是 f 或 f()），再去掉其后空格形式 ()。
+			rest := strings.TrimSpace(cur[toks[1].end:])
+			rest = stripFuncParens(rest)
+			if rest == "" {
+				return "", false
+			}
+			cur = rest
+			changed = true
+			continue
+		}
+		if shellReservedPrefixes[lower] {
+			cur = strings.TrimSpace(cur[toks[0].end:])
+			if cur == "" {
+				return "", false
+			}
+			changed = true
+			continue
+		}
+		if lower == "case" {
+			if rest, ok := stripCaseClause(cur, toks); ok {
+				cur = rest
+				changed = true
+				continue
+			}
+			break
+		}
+		if rest, ok := stripFuncDef(cur, toks); ok {
+			cur = rest
+			changed = true
+			continue
+		}
+		break
+	}
+	return cur, changed
+}
+
+// stripFuncParens 去掉函数名后紧跟的 `()`（允许中间空白，如 `function f ()`）。
+func stripFuncParens(rest string) string {
+	rest = strings.TrimSpace(rest)
+	if strings.HasPrefix(rest, "()") {
+		return strings.TrimSpace(rest[2:])
+	}
+	if strings.HasPrefix(rest, "(") {
+		if k := strings.IndexByte(rest, ')'); k > 0 && strings.TrimSpace(rest[1:k]) == "" {
+			return strings.TrimSpace(rest[k+1:])
+		}
+	}
+	return rest
+}
+
+// stripFuncDef 识别 `NAME() …` 或 `NAME () …` 函数定义头，返回其后的文本。
+func stripFuncDef(cur string, toks []segTok) (string, bool) {
+	first := cur[toks[0].start:toks[0].end]
+	if strings.HasSuffix(first, "()") && len(first) > 2 {
+		return strings.TrimSpace(cur[toks[0].end:]), true
+	}
+	if len(toks) >= 2 {
+		second := cur[toks[1].start:toks[1].end]
+		if second == "()" {
+			return strings.TrimSpace(cur[toks[1].end:]), true
+		}
+		if second == "(" && len(toks) >= 3 && cur[toks[2].start:toks[2].end] == ")" {
+			return strings.TrimSpace(cur[toks[2].end:]), true
+		}
+	}
+	return "", false
+}
+
+// stripCaseClause 在 `case … in` 之后找第一个非引号/未转义 `)`，返回其后的
+// 命令文本（guardx#319 的常见单层 clause 形态）。
+func stripCaseClause(cur string, toks []segTok) (string, bool) {
+	inIdx := -1
+	for k := 1; k < len(toks); k++ {
+		t := cur[toks[k].start:toks[k].end]
+		if t == "in" {
+			inIdx = k
+			break
+		}
+	}
+	if inIdx < 0 {
+		return "", false
+	}
+	rest := cur[toks[inIdx].end:]
+	inSingle, inDouble := false, false
+	for i := 0; i < len(rest); i++ {
+		switch {
+		case inSingle:
+			if rest[i] == '\'' {
+				inSingle = false
+			}
+		case inDouble:
+			if rest[i] == '\\' && i+1 < len(rest) {
+				i++
+			} else if rest[i] == '"' {
+				inDouble = false
+			}
+		default:
+			switch rest[i] {
+			case '\\':
+				i++
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case ')':
+				if tail := strings.TrimSpace(rest[i+1:]); tail != "" {
+					return tail, true
+				}
+				return "", false
+			}
+		}
+	}
+	return "", false
 }
 
 // splitFlagPayload 从 j 起扫描前缀派发器自身的参数，寻找「值载荷即待执行
@@ -489,7 +961,7 @@ func shellWordValue(tok string) string {
 // （bash --rcfile x、bash script.sh）不是 -c 派发，不解包。
 func unwrapShellC(seg string, toks []segTok, from int) (string, bool) {
 	for i := from; i < len(toks); i++ {
-		t := seg[toks[i].start:toks[i].end]
+		t := shellWordValue(seg[toks[i].start:toks[i].end])
 		if t == "--" {
 			return "", false
 		}
@@ -499,7 +971,11 @@ func unwrapShellC(seg string, toks []segTok, from int) (string, bool) {
 		if i+1 >= len(toks) {
 			return "", false // -c 悬空：残缺形态不解
 		}
-		return trimSymmetricQuotes(seg[toks[i+1].start:toks[i+1].end]), true
+		script := strings.TrimSpace(shellWordValue(seg[toks[i+1].start:toks[i+1].end]))
+		if script == "" {
+			return "", false // 空脚本体：不并空段
+		}
+		return script, true
 	}
 	return "", false
 }
@@ -536,15 +1012,19 @@ func cFlagCluster(t string) bool {
 	return false
 }
 
-// dispatchName 派发器头的归一：剥对称引号（'bash' 运行期仍是 bash）、小写
-// （大小写形态多解只会多并段）、取 basename
-// （/bin/bash、./bash 归一）。
+// dispatchName 派发器头的归一：按外层 shell 语义脱壳（'bash'、"rm"、r\m、
+// \rm 还原成真实 argv 词——guardx#321）→ 小写（大小写形态多解只会多并段）
+// → 取 basename（/bin/bash、./bash 归一）。
 func dispatchName(tok string) string {
-	tok = strings.ToLower(trimSymmetricQuotes(tok))
-	if k := strings.LastIndexByte(tok, '/'); k >= 0 {
-		tok = tok[k+1:]
+	return normalizeCommandWord(shellWordValue(tok))
+}
+
+// normalizeCommandWord 已脱壳命令词的归一：小写 + 取 basename。
+func normalizeCommandWord(word string) string {
+	if k := strings.LastIndexByte(word, '/'); k >= 0 {
+		word = word[k+1:]
 	}
-	return tok
+	return strings.ToLower(word)
 }
 
 // trimSymmetricQuotes 剥掉首尾成对的引号（派发器脚本体的 '…' / "…"）。
