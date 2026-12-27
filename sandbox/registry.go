@@ -106,19 +106,24 @@ func (r *Registry) Register(p Provider) error {
 //
 // 传多个 Budget 时**逐项取要求更高者**（MaxCalls/MaxBytes/MaxMemory 取最大，
 // WallClock 取最长）。合并不做「求和」——那是配额语义，不是上限语义。
+//
+// 同档位并列时按标识（ID）字典序取最小者——与 Providers() 的排序同一套顺序
+// （审计 2026-12-11：此前同级按注册序取胜，与列举视图给出的顺序不一致，
+// 一次无关的配置重排就会换掉执行方；backend.Registry 同口径）。
 func (r *Registry) Resolve(min Level, budget ...Budget) (Provider, error) {
 	req := mergeBudgets(budget...)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var best Provider
 	for _, p := range r.providers {
-		if !p.Level().AtLeast(min) {
+		pl := p.Level()
+		if !pl.AtLeast(min) {
 			continue
 		}
 		if !supportsBudget(p, req) {
 			continue
 		}
-		if best == nil || p.Level() < best.Level() {
+		if best == nil || pl < best.Level() || (pl == best.Level() && p.ID() < best.ID()) {
 			best = p
 		}
 	}
