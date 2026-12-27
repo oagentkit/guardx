@@ -97,7 +97,7 @@ type Rule struct {
 // 吞掉后凭证词失配）整值原文返回。收编 keys? 后 foo_key/keys/keys 复数
 // 一并命中；已知代价与 pass 同款：monkeys/turkeys 这类以 keys 结尾的普通词
 // 误伤（over-mask 是安全方向）。JSON 面（jsonredact.go）词表同步收编。
-const credentialSuffixGeneral = `(?:secrets?|pass(?:words?|wds?|es)?|pwds?|passphrases?|keys?|api_?keys?|access_?keys?|private[-_]?keys?|secret[-_]?keys?|client[-_]?keys?|auths?|kubeconfig)`
+const credentialSuffixGeneral = `(?:secrets?|pass(?:words?|wds?|es)?|pwds?|passphrases?|keys?|api_?keys?|access_?keys?|private[-_]?keys?|secret[-_]?keys?|client[-_]?keys?|auths?|authorization|credentials?|cookies?|set[-_]?cookie|sessions?|session[-_]?ids?|kubeconfig)`
 
 // credTokenPrefix 凭证语义的 token 复合前缀段（v0.18.1 收窄，oagentkit/guardx#52）：
 // 复数 tokens 只在「凭证前缀段 + tokens」时命中。
@@ -233,7 +233,7 @@ var builtinRules = []Rule{
 		// glpat-（GitLab PAT，guardx#57：v0.19.0 实测泄漏）；AIza（Google API
 		// key，官方格式 AIza+35 位，guardx#75 收编，{30,} 容截断残段）。
 		Name: "vendor-token-prefix",
-		Re:   regexp.MustCompile(`\b(sk-ant-[A-Za-z0-9_-]{16,}|sk-(?:proj|svcacct|None)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b`),
+		Re:   regexp.MustCompile(`\b(sk-ant-[A-Za-z0-9_-]{16,}|sk-(?:proj|svcacct|None)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b`),
 		Repl: "****",
 	},
 	{
