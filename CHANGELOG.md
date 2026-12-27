@@ -4,6 +4,19 @@
 
 ## [v0.34.3] — 2026-12-27
 
+### 修复(logredact)：凭证词表两面收编 + cookie/session 键族 + vendor 前缀补项
+
+#324 文本面 credentialSuffixGeneral 补 credentials? / authorization，与 JSON 面
+jsonCredentialSuffixGeneral 同词（JSON 面已含此二词，文本面原文落盘）。
+#325 cookie / session / Set-Cookie 键族同时收编两面词表：cookies?、set[-_]?cookie、
+sessions?、session[-_]?ids? —— 文本 kv、JSON 键名与结构化键名三面一致打码
+（Cookie: / Set-Cookie: 头载荷此前整段原文）。
+#326 vendor-token-prefix 补 Stripe (sk|rk)_(live|test)_、GH[u/s/r]_、npm_、hf_；
+ghp_/gho_ 合并为 gh[pousr]_ 保持现状。
+Closes #324
+Closes #325
+Closes #326
+
 ### 修复(permgate)：派发器解包补四类盲区——前缀链普通内核/保留字结构/派发链清单/命令名归一
 
 #318 前缀链与前导赋值后接普通命令：unwrapDispatchOne 在内核不是派发器时
