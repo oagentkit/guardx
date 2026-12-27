@@ -1,7 +1,6 @@
 package logredact
 
 import (
-	"cmp"
 	"net"
 	"reflect"
 	"regexp"
@@ -458,7 +457,7 @@ func (m *Masker) maskStringLocked(s string) string {
 			origins = append(origins, origin)
 		}
 	}
-	slices.SortFunc(origins, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	slices.SortFunc(origins, longerFirst)
 	for _, origin := range origins {
 		s = strings.ReplaceAll(s, origin, m.origins[origin])
 	}

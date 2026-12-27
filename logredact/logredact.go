@@ -552,13 +552,26 @@ func hintMatch(r Rule, m string) string {
 	return m[:lo] + MaskHintWith(m[lo:hi], r.Keep) + m[hi:]
 }
 
+// longerFirst 秘密替换序：长串优先，同长度按字典序决胜（全序）。
+//
+// 只按长度排的话，同长度的秘密之间顺序取决于输入：RedactSecrets 取决于实参序，
+// Masker 的 origins 来自 map（每次迭代随机）——互相重叠的同长度秘密因此会
+// 产出不同掩码结果（同一份状态两次调用结果不一样）。字典序决胜把两处都钉成
+// 确定性输出。
+func longerFirst(a, b string) int {
+	if c := cmp.Compare(len(b), len(a)); c != 0 {
+		return c
+	}
+	return cmp.Compare(a, b)
+}
+
 // RedactSecrets 抹除调用方已知的确切秘密（clone URL 内嵌 token、动态签发的临时
 // 凭据等）：与模式化 Redact 互补——Redact 靠规则打码未知形态的凭据，本函数抹除
 // 已知值。与 Masker 相反，高敏感秘密不做令牌、不回填（Masker 只收低敏感拓扑标识）。
-// 长秘密优先替换（防短串是长串前缀时留下尾段泄漏），空串忽略。
+// 长秘密优先替换（防短串是长串前缀时留下尾段泄漏），同长度按字典序决胜，空串忽略。
 func RedactSecrets(s string, secrets ...string) string {
 	sorted := append([]string(nil), secrets...)
-	slices.SortFunc(sorted, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	slices.SortFunc(sorted, longerFirst)
 	for _, sec := range sorted {
 		if sec == "" {
 			continue
