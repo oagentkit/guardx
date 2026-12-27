@@ -2,6 +2,152 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.3] — 2026-12-27
+
+### 修复(permgate)：派发器解包补四类盲区——前缀链普通内核/保留字结构/派发链清单/命令名归一
+
+#318 前缀链与前导赋值后接普通命令：unwrapDispatchOne 在内核不是派发器时
+返回「内核起到段尾」（i>0 或命令名被改写/路径化时）；sudo rm -rf /、env
+rm -rf /、FOO=1 rm -rf / 等不再是整段不可见。
+#319 段首保留字与结构：新增 stripLeadingSyntax 剥离 then/do/else/elif/if/
+while/until/!/coproc、开符号 (/{ 及配对闭符号、function NAME [()] / NAME()、
+case … in PATTERN) 头；逐层返回剩余命令文本。
+#320 派发器清单：shell 家族补 fish/ash/csh/tcsh/mksh；新增 busybox、trap、
+timeout/nice/stdbuf/flock/taskset/ionice/time/chroot/unshare/watch/script/
+su/doas/ssh/parallel/setarch 透传前缀；docker exec / kubectl exec 子命令与
+operands/cmds/splits/lookup 档案；未登记子命令（docker rm 等）不解包。
+#321 命令名归一：dispatchName 统一经 shellWordValue 脱壳（\\rm、"rm"、
+r\\m 还原），取出 basename+小写；exec/command 内建前缀登记为前缀链；
+command -v/-V、taskset -p 查询形态走 lookup 不解包。
+Closes #318
+Closes #319
+Closes #320
+Closes #321
+
+### 修复(permgate)：env -S/--split-string 载荷即派发串——拆出内层命令进段面
+
+GNU env -S/--split-string 的值本身是命令行（env 做 quote-aware 拆分后 exec）。
+此前 -S 被登记为普通值旗，skipPrefixArgs 消费「旗+值」后直接到输入末尾：
+值载荷里的 bash -c 内核不解包，内层 rm 段不进段面——deny 规则 rm -rf:* 失配、
+yolo 直通；allow env:* 按整段前缀命中放行。
+修法：prefixProfile 增加 splits 面（env -S/--split-string）；前缀链解包时命中
+即把值 token 按外层 shell 语义还原（shellWordValue）并串接其后剩余 argv
+（GNU env 语义：env -S bash -c '...' 形式同样成立），拼成内层命令行交给下一层
+解包（深度仍受 MaxDispatchDepth 约束）。载荷解不成派发器形态时维持原样、退回
+既有 skipPrefixArgs 路径。支持 -S"..." / --split-string="..." 内联值。
+Closes #310
+
+### 修复(permgate)：find -exec / xargs 自派发形态进守门（#309）
+
+find -exec/-execdir/-ok/-okdir 与 xargs 的执行 operand 是目标程序自身的
+参数语法、不进 UnwrapDispatch 段面：deny 规则看不见内层命令（yolo 直通），
+allow 前缀（find:* / xargs:*）整段搭车放行。
+- permgate/permgate.go：新增 hasSelfDispatch（前缀派发链剥壳 + find 执行
+  旗标 / xargs 识别）；faceMatch allow 侧恒失配、deny/ask 侧视为命中（与
+  #285 进程替换守门同方向）
+- 回归测试：permgate/issue309_test.go（单测 + deny/yolo + allow 前缀 + ask）
+
+### 修复(egress)：还原 IPv4-translated（::ffff:0:0:0/96）载体并补语料（#308）
+
+IPv4-translated 形态（RFC 2765 SIIT）内嵌的回环/私网/云元数据/CGNAT 此前
+既不满足 Is4In6 也不命中 NAT64 还原，又不在 ipv6SpecialUse 表内，落入
+ipv6Policy 被整族放行——字面量/URL/解析三层及 netguard、egressproxy 两个
+消费面同放行。
+- egress/egress.go：addrPolicy 新增 unwrapTranslated（bytes 0-7 零、8-9
+  ff ff、10-11 零 → 还原 bytes 12-15 走同一 ipv4Policy，与 NAT64 对称）；
+  ipv6SpecialUse 补 ::ffff:0:0:0/96 兜底
+- 回归测试：egress/issue308_test.go（三层 + resolver）、netguard/issue308_test.go、
+  egressproxy/issue308_test.go；egress_test.go 补四例；urlguard_equiv_test.go
+  补四例并登记 urlguard 侧已知差异（oekit/pkg#919 同根因待修）
+
+### 修复(logredact)：同长度秘密按字典序决胜——掩码输出确定性
+
+RedactSecrets 与 Masker.maskStringLocked 只按长度降序排秘密，同长度无决胜
+键：Masker 的 origins 来自 map（遍历顺序随机），重叠的同长度秘密同一状态
+两次 Mask 可在 «T1»c / a«T2» 间随机变化；RedactSecrets 随实参顺序变化。
+抽共用 longerFirst（长串优先，同长度字典序决胜）钉成总序。
+Closes #314
+
+### 修复(sandbox)：EgressSpec.SatisfiedVerdict 拒绝 typed-nil 后端
+
+provider 入参是 any，没有 Registry 的 typed-nil 过滤：类型断言命中
+EgressVerifier / EgressEnforcer 后在 nil 接收者方法上 panic。抽出共用
+isNilValue（isNilProvider 收编到它），typed-nil 与「未声明出口能力」同判
+（判不满足、SatisfiedBy 同源一致）。
+Closes #313
+
+### 修复(ticket)：NewWithBackend 对 typed-nil Backend 退化为进程内实现
+
+只判 b == nil 会把 typed-nil Backend 存入 Store，随后 Issue 路径的
+backend.Put 在 nil 接收者上解引用 panic。补 isNilBackend 判据，typed-nil
+与 nil 同口径退化为内存实现（DefaultMaxEntries）。
+Closes #312
+
+### 修复(egress,egressproxy,netguard)：typed-nil Resolver 回退默认解析器，不再 panic
+
+三处注入解析器的接口只判接口 == nil / != nil：typed-nil（接口非 nil、持有
+nil 指针）会漏过兜底，随后在 r.LookupIP 上 nil 解引用 panic。补 isNilResolver
+判据（Pointer/Map/Slice/Interface/Func 的 IsNil），typed-nil 与 nil 同口径
+回退 net.DefaultResolver；egressproxy.Policy.resolver() 归一为 nil 交给 egress。
+Closes #311
+
+### 修复(sandbox)：Resolve 同档位按 ID 字典序取最小者——与 Providers 排序同口径
+
+此前同级严格 < 比较，先注册者胜出；Providers() 却按 (level, id) 排序——列举
+视图与实际选路是两套顺序，且选路随配置重排漂移。对齐 backend.Registry 的
+「满足者取最弱，同档按 ID 字典序」。
+Closes #306
+
+### 修复(sandbox,backend)：typed-nil 后端按空后端拒绝，不再装配期 panic
+
+Register / Spec.SatisfiedBy 只判接口 == nil，放行 typed-nil 后在 b.ID() /
+b.Isolation() 上 nil 解引用。补 isNilProvider / isNilBackend 判据（覆盖
+Pointer/Map/Slice/Interface/Func），与 invoke.isNilStage（guardx#163）同口径。
+Closes #305
+
+- 杂务(deps)：依赖地板追到最新——concurrency v0.55.3 / logx v0.19.2 / pkg v0.93.0
+
+由 bump_dep_floors 施作（矩阵地板跑步机例行追平）。只改 go.mod / go.sum。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.2
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.1` | `v0.55.2` |
+| `github.com/oekit/pkg` | `v0.91.0` | `v0.92.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.0` | `v0.55.1` |
+| `github.com/oekit/pkg` | `v0.90.0` | `v0.91.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
+- 测试(egress)：IPv4-translated 条目移入一致区——pkg v0.93.0 已修 urlguard（oekit/pkg#919）
+
+地板抬到 pkg v0.93.0 后，urlguard 对 ::ffff:0:0:0/96 载体同样阻断，原先登记的
+4 条已知差异已消失；按测试提示移入一致区（diffWhy 置空），egress 侧保持不变。
+
+
 ## [v0.34.2] — 2026-12-26
 
 ### 修复(permgate)：派发器档案补齐长形态值旗与 sudo -h
