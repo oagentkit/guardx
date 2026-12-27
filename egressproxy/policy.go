@@ -29,6 +29,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -267,13 +268,27 @@ func (p Policy) PermitResolving(ctx context.Context, host string, port int) ([]n
 	return addrs, nil
 }
 
-// resolver 取注入的解析器；nil 交由 egress.CheckHostResolving 落到
-// net.DefaultResolver。
+// resolver 取注入的解析器；nil / typed-nil 交由 egress.CheckHostResolving
+// 落到 net.DefaultResolver。typed-nil 只判 == nil 会漏过来，随后在
+// LookupIP 上 nil 解引用。
 func (p Policy) resolver() egress.Resolver {
-	if p.Resolver == nil {
+	if isNilResolver(p.Resolver) {
 		return nil
 	}
 	return p.Resolver
+}
+
+// isNilResolver 报告注入解析器是否为 nil 或 typed-nil（接口非 nil、持有 nil 指针）。
+func isNilResolver(r Resolver) bool {
+	if r == nil {
+		return true
+	}
+	rv := reflect.ValueOf(r)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
 }
 
 func (p Policy) portAllowed(port int) bool {
