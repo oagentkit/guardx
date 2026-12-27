@@ -398,9 +398,17 @@ func (m *Masker) walkReflect(v any, kind walkKind, depth int) any {
 		}
 		walked := m.walkReflect(rv.Elem().Interface(), kind, depth+1)
 		p := reflect.New(rv.Type().Elem())
-		if wv := reflect.ValueOf(walked); wv.IsValid() && wv.Type().AssignableTo(p.Elem().Type()) {
-			p.Elem().Set(wv)
-			return p.Interface()
+		if wv := reflect.ValueOf(walked); wv.IsValid() {
+			// 字符串叶子返回裸 string；指向命名 string（type HostID string）时经
+			// Convert 还型（与 walkAssignable 同判据）——不还型则 AssignableTo 为
+			// false，下面兜底 return v 把原文指针原样放回 ⇒ 静默漏掩。
+			if wv.Type() == stringType && p.Elem().Kind() == reflect.String && p.Elem().Type() != stringType {
+				wv = wv.Convert(p.Elem().Type())
+			}
+			if wv.Type().AssignableTo(p.Elem().Type()) {
+				p.Elem().Set(wv)
+				return p.Interface()
+			}
 		}
 		return v
 	case reflect.Interface:
