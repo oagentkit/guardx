@@ -3,6 +3,7 @@ package sandbox
 import (
 	"cmp"
 	"context"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -27,13 +28,29 @@ type Registry struct {
 // NewRegistry 空登记簿。
 func NewRegistry() *Registry { return &Registry{} }
 
+// isNilProvider 报告后端是否为 nil 或 typed-nil（接口值非 nil、但装的是
+// nil 指针）。只判 p == nil 会放行 typed-nil，随后 p.ID() 在 nil 接收者上
+// 解引用——装配期就 panic 进调用方 goroutine；与 invoke.isNilStage 同判据
+// （guardx#163），本包此前漏了这层（审计 2026-12-11）。
+func isNilProvider(p Provider) bool {
+	if p == nil {
+		return true
+	}
+	rv := reflect.ValueOf(p)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
+}
+
 // Register 登记一个后端。
 //
 // 重复标识即拒：两个后端同标识时，按标识选中哪一个取决于登记顺序——而
 // 「选中哪个后端」直接决定这次执行的实际隔离强度。那是**装配期缺陷**，
 // 不能留到执行期、靠某次恰好选对了来兜。
 func (r *Registry) Register(p Provider) error {
-	if p == nil {
+	if isNilProvider(p) {
 		return errors.New("sandbox: 不能登记空后端")
 	}
 	id := p.ID()
@@ -89,19 +106,24 @@ func (r *Registry) Register(p Provider) error {
 //
 // 传多个 Budget 时**逐项取要求更高者**（MaxCalls/MaxBytes/MaxMemory 取最大，
 // WallClock 取最长）。合并不做「求和」——那是配额语义，不是上限语义。
+//
+// 同档位并列时按标识（ID）字典序取最小者——与 Providers() 的排序同一套顺序
+// （审计 2026-12-11：此前同级按注册序取胜，与列举视图给出的顺序不一致，
+// 一次无关的配置重排就会换掉执行方；backend.Registry 同口径）。
 func (r *Registry) Resolve(min Level, budget ...Budget) (Provider, error) {
 	req := mergeBudgets(budget...)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var best Provider
 	for _, p := range r.providers {
-		if !p.Level().AtLeast(min) {
+		pl := p.Level()
+		if !pl.AtLeast(min) {
 			continue
 		}
 		if !supportsBudget(p, req) {
 			continue
 		}
-		if best == nil || p.Level() < best.Level() {
+		if best == nil || pl < best.Level() || (pl == best.Level() && p.ID() < best.ID()) {
 			best = p
 		}
 	}

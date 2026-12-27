@@ -15,6 +15,7 @@ package backend
 import (
 	"cmp"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,22 @@ var ErrDuplicateID = errors.New("backend: 后端 ID 重复登记")
 
 // ErrBadBackend 试图登记不合法的后端（nil / 空 ID）。
 var ErrBadBackend = errors.New("backend: 后端不合法")
+
+// isNilBackend 报告后端是否为 nil 或 typed-nil（接口值非 nil、但装的是
+// nil 指针）。只判 b == nil 会放行 typed-nil，随后 b.ID()/Isolation() 在
+// nil 接收者上解引用——装配期 panic；与 invoke.isNilStage（guardx#163）和
+// sandbox.isNilProvider 同判据。
+func isNilBackend(b Backend) bool {
+	if b == nil {
+		return true
+	}
+	rv := reflect.ValueOf(b)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
+}
 
 // entry 一条登记：后端 + 登记时缓存的身份快照。
 //
@@ -50,7 +67,7 @@ type Registry struct {
 // 拒绝的三种情形都报错而不是「尽力而为」：nil / 空 ID 是声明缺陷，
 // ID 重复会让「选到了谁」不可判定。
 func (r *Registry) Register(b Backend) error {
-	if b == nil {
+	if isNilBackend(b) {
 		return errors.Wrap(ErrBadBackend, "backend: 登记的后端是 nil")
 	}
 	// 宿主方法在锁外取一次：慢 ID() 只拖慢它自己这次登记，不拖住登记簿。
