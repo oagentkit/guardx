@@ -78,6 +78,11 @@
 // `git status > /etc/passwd` 不得搭 `git status:*` 的车放行；与替换体守门
 // 语义有一处不同：单、双引号内都是字面（双引号内的 `>` 不构成重定向，
 // `git status "a>b"` 不得误伤），反斜杠转义 `\>` 亦为字面（hasRedirect）。
+// 目标程序自派发（#309）：`find -exec/-execdir/-ok/-okdir` 与 `xargs` 的执行
+// operand 是目标程序自身的参数语法、不进 UnwrapDispatch 段面——allow 侧含
+// 这类形态的段恒失配（与 hasRedirect 同方向：`find:*` / `xargs:*` 不得放行
+// 内层命令），deny/ask 侧视为命中（与命令替换守门同方向：yolo/白名单下
+// deny 失配即无确认放行，宁可误拦；hasSelfDispatch）。
 package permgate
 
 import (
@@ -748,29 +753,31 @@ func mixedGlobContent(content string) bool {
 
 // faceMatch 单面命中：Allow 全段命中（universal），Deny/Ask 任一段命中
 // （existential）——两个方向都是各自的保守侧。
-// Allow 侧另有两道守门（guardx#144/#161）：段内含命令替换/参数展开面
-// （$(`、反引号、`${`）或未加引号包裹的重定向操作符（`>` `<`）时该段恒失配
+// Allow 侧另有三道守门（guardx#144/#161/#309）：段内含命令替换/参数展开面
+// （$(`、反引号、`${`）、未加引号包裹的重定向操作符（`>` `<`）或目标程序
+// 自派发形态（`find -exec…` / `xargs`）时该段恒失配
 // ——allow 前缀按字面文本核对，替换体的真实命令在运行期才展开、重定向目标
-// 路径不在规则审视面内（`git status $(curl evil)` / `git status > /etc/passwd`
-// 搭 `git status:*` 的车曾原样放行，与「拆不动的形态宁可失配」的包注释承诺
-// 相反）。
+// 路径与自派发内层命令不在规则审视面内（`git status $(curl evil)` /
+// `git status > /etc/passwd` / `find . -exec rm -rf / {} \;` 搭
+// `git status:*` / `find:*` 的车曾原样放行，与「拆不动的形态宁可失配」的
+// 包注释承诺相反）。
 // Deny/Ask 侧的替换体守门方向相反（guardx#181）：段内含命令替换面（含引号外
-// 进程替换 `<(`/`>(`，guardx#285）时**视为
-// 命中**——替换体不可字面核对，deny 是最后一道硬闸，yolo/白名单下 deny
-// 失配即无确认放行（漏放方向），宁可误拦；ask 同侧（不可解析的段强制问）。
+// 进程替换 `<(`/`>(`，guardx#285）或目标程序自派发形态（#309）时**视为
+// 命中**——替换体/自派发内层不可字面核对，deny 是最后一道硬闸，yolo/白名单下
+// deny 失配即无确认放行（漏放方向），宁可误拦；ask 同侧（不可解析的段强制问）。
 // 混用形态（#183）退化为 glob 前缀匹配（wildcardPrefixMatch）：宽于字面前缀
 // 意图的部分由 OnConfigWarn 告警兜底（见 matchRules）。
 func faceMatch(face subjectFace, content, prefix string, isPrefix, mixedGlob bool, pol Behavior) bool {
 	if pol == Allow {
 		for _, seg := range face {
-			if hasCommandSubstitution(seg) || hasRedirect(seg) || !segMatch(content, prefix, isPrefix, mixedGlob, seg) {
+			if hasCommandSubstitution(seg) || hasRedirect(seg) || hasSelfDispatch(seg) || !segMatch(content, prefix, isPrefix, mixedGlob, seg) {
 				return false
 			}
 		}
 		return true
 	}
 	for _, seg := range face {
-		if hasCommandSubstitution(seg) || segMatch(content, prefix, isPrefix, mixedGlob, seg) {
+		if hasCommandSubstitution(seg) || hasSelfDispatch(seg) || segMatch(content, prefix, isPrefix, mixedGlob, seg) {
 			return true
 		}
 	}
@@ -874,6 +881,60 @@ func hasCommandSubstitution(seg string) bool {
 			return true
 		case c == '`':
 			return true
+		}
+	}
+	return false
+}
+
+// hasSelfDispatch 报告段内是否出现目标程序自派发形态（guardx#309）：
+//   - `find` 族带执行旗标 `-exec` / `-execdir` / `-ok` / `-okdir`（其后 operand
+//     是运行期真实执行的内核命令，如 `find . -exec rm -rf / {} \;`）；
+//   - `xargs` 族（执行参数化/标准输入构造出的命令，任意 xargs 都可能执行
+//     不在规则审视面内的内核，宁可误拦）。
+//
+// 词法口径与 UnwrapDispatch 同源：先跳前导 KEY=VAL 赋值与前缀派发链
+// （env/sudo/nohup/setsid，剥到内核候选），再看内核名（basename + 剥对称
+// 引号 + 小写）是否为 find/xargs；find 的执行旗标按 token 判（同样剥引号）。
+// 只认段首内核——`echo find -exec rm` 这类把 find 当数据参数的形态不触发。
+// 与 hasCommandSubstitution/hasRedirect 同款的词法守门：解不开的形态取保守侧
+// （allow 恒失配、deny/ask 视为命中）。
+func hasSelfDispatch(seg string) bool {
+	toks := lexSegTokens(seg)
+	if len(toks) == 0 {
+		return false
+	}
+	tokText := func(i int) string { return seg[toks[i].start:toks[i].end] }
+	i := 0
+	for i < len(toks) {
+		t := tokText(i)
+		if strings.HasPrefix(t, "-") || !strings.Contains(t, "=") || !isEnvAssign(t) {
+			break
+		}
+		i++
+	}
+	if i >= len(toks) {
+		return false
+	}
+	for {
+		prof, isPrefix := dispatchPrefixes[dispatchName(tokText(i))]
+		if !isPrefix {
+			break
+		}
+		next, ok := skipPrefixArgs(seg, toks, i+1, prof)
+		if !ok {
+			return false
+		}
+		i = next
+	}
+	switch dispatchName(tokText(i)) {
+	case "xargs":
+		return true
+	case "find":
+		for j := i + 1; j < len(toks); j++ {
+			switch strings.ToLower(trimSymmetricQuotes(tokText(j))) {
+			case "-exec", "-execdir", "-ok", "-okdir":
+				return true
+			}
 		}
 	}
 	return false
