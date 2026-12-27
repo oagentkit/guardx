@@ -16,9 +16,9 @@
 //     误杀公网目标（解析层防护由消费方按需叠加，如自定义 DialContext 的
 //     Control 钩子二次校验解析结果；需要本包出解析判定时用
 //     CheckResolving）；
-//   - IPv4-mapped IPv6（::ffff:0:0/96）与 NAT64 well-known prefix
-//     （64:ff9b::/96）先还原内嵌 IPv4 再套同一套 IPv4 策略——这是绕过
-//     IP 围栏的经典逃逸路径；
+//   - IPv4-mapped IPv6（::ffff:0:0/96）、NAT64 well-known prefix
+//     （64:ff9b::/96）与 IPv4-translated（::ffff:0:0:0/96，RFC 2765）先
+//     还原内嵌 IPv4 再套同一套 IPv4 策略——这是绕过 IP 围栏的经典逃逸路径；
 //   - 显式排除 special-use IPv6 段（ORCHID/discard/benchmark/文档段）——
 //     标准库 IsPrivate 等判定不覆盖这些段。
 //
@@ -193,6 +193,11 @@ func addrPolicy(addr netip.Addr, p Policy) (netip.Addr, string) {
 	if addr.Is6() && !addr.Is4In6() {
 		if v4, ok := unwrapNAT64(addr); ok {
 			effective = v4
+		} else if v4, ok := unwrapTranslated(addr); ok {
+			// IPv4-translated（::ffff:0:0:0/96，guardx#308）：与 NAT64 对称
+			// 还原内嵌 IPv4 走同一套 IPv4 策略——回环/私网/云元数据换这种
+			// IPv6 写法不得穿透字面量围栏。
+			effective = v4
 		}
 	}
 	if effective.Is4() || effective.Is4In6() {
@@ -228,6 +233,26 @@ func unwrapNAT64(a netip.Addr) (netip.Addr, bool) {
 		if x != 0 {
 			return netip.Addr{}, false
 		}
+	}
+	var v4 [4]byte
+	copy(v4[:], b[12:16])
+	return netip.AddrFrom4(v4), true
+}
+
+// unwrapTranslated 还原 IPv4-translated 形态（::ffff:0:0:0/96，RFC 2765 SIIT）
+// 内嵌的 IPv4（guardx#308）：字节 0-7 全零、字节 8-9 为 ff ff、字节 10-11 全零
+// 时取字节 12-15 还原。netip.Addr.Is4In6 只认 mapped 块（::ffff:0:0/96，字节
+// 10-11 为 ff ff），本段既不满足 Is4In6 也不满足 NAT64 前缀，此前落入
+// ipv6Policy 被整族放行。非 translated 形态返回 false。
+func unwrapTranslated(a netip.Addr) (netip.Addr, bool) {
+	b := a.As16()
+	for _, x := range b[:8] {
+		if x != 0 {
+			return netip.Addr{}, false
+		}
+	}
+	if b[8] != 0xff || b[9] != 0xff || b[10] != 0 || b[11] != 0 {
+		return netip.Addr{}, false
 	}
 	var v4 [4]byte
 	copy(v4[:], b[12:16])
@@ -294,16 +319,17 @@ func ipv4Policy(a netip.Addr, p Policy) string {
 // fec0::/10（site-local，RFC 3879 已废弃但企业网历史在用）由 urlguard 语料
 // 比对发现本表缺段后补齐。
 var ipv6SpecialUse = []netip.Prefix{
-	netip.MustParsePrefix("::/96"),          // IPv4-compatible（::127.0.0.1 即回环的 IPv6 写法；RFC 4291 已废弃）
-	netip.MustParsePrefix("fec0::/10"),      // site-local（RFC 3879 已废弃，企业网历史在用）
-	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 本地 use（不还原）
-	netip.MustParsePrefix("100::/64"),       // discard-only
-	netip.MustParsePrefix("2001:2::/48"),    // benchmark
-	netip.MustParsePrefix("2001:10::/28"),   // ORCHID（废弃）
-	netip.MustParsePrefix("2001:20::/28"),   // ORCHID2
-	netip.MustParsePrefix("2001:db8::/32"),  // 文档段
-	netip.MustParsePrefix("2002::/16"),      // 6to4
-	netip.MustParsePrefix("2001:0::/32"),    // Teredo
+	netip.MustParsePrefix("::/96"),           // IPv4-compatible（::127.0.0.1 即回环的 IPv6 写法；RFC 4291 已废弃）
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // IPv4-translated（RFC 2765；guardx#308，正常路径已在 unwrapTranslated 还原）
+	netip.MustParsePrefix("fec0::/10"),       // site-local（RFC 3879 已废弃，企业网历史在用）
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 本地 use（不还原）
+	netip.MustParsePrefix("100::/64"),        // discard-only
+	netip.MustParsePrefix("2001:2::/48"),     // benchmark
+	netip.MustParsePrefix("2001:10::/28"),    // ORCHID（废弃）
+	netip.MustParsePrefix("2001:20::/28"),    // ORCHID2
+	netip.MustParsePrefix("2001:db8::/32"),   // 文档段
+	netip.MustParsePrefix("2002::/16"),       // 6to4
+	netip.MustParsePrefix("2001:0::/32"),     // Teredo
 }
 
 func ipv6Policy(a netip.Addr, p Policy) string {
