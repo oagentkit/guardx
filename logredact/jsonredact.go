@@ -48,7 +48,7 @@ import (
 // `api_?keys?` 只见下划线（键后紧邻 [=:'] 形态约束），JSON 键名没有这层
 // 约束，kebab 拼法（x-api-key）必须命中（v0.18.1 修复：两处词表拆开声明，
 // 不再共用常量——共用会把文本面的窄分隔符带进 JSON 面）。
-const jsonCredentialSuffixGeneral = `(?:secrets?|pass(?:words?|wds?|es)?|pwds?|passphrases?|keys?|api[_-]?keys?|access[_-]?keys?|private[_-]?keys?|secret[_-]?keys?|client[_-]?keys?|auths?|authorization|credentials?|kubeconfig)`
+const jsonCredentialSuffixGeneral = `(?:secrets?|pass(?:words?|wds?|es)?|pwds?|passphrases?|keys?|api[_-]?keys?|access[_-]?keys?|private[_-]?keys?|secret[_-]?keys?|client[_-]?keys?|auths?|authorization|credentials?|cookies?|set[_-]?cookie|sessions?|session[_-]?ids?|kubeconfig)`
 
 var jsonCredentialKeyRe = regexp.MustCompile(
 	`(?i)(?:(?:` + jsonCredentialSuffixGeneral + `)(?:[_-][a-z0-9_-]*)*$` +
