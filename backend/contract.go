@@ -135,7 +135,7 @@ func (s Spec) SatisfiedBy(b Backend) error {
 	if err := s.Validate(); err != nil {
 		return errors.Wrap(ErrBadSpec, "backend: "+err.Error())
 	}
-	if b == nil {
+	if isNilBackend(b) {
 		return errors.Wrap(ErrSilent, "backend: 没有可判定的后端")
 	}
 	if !b.Isolation().Valid() {
