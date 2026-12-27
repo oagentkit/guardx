@@ -2,6 +2,10 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.4] — 2026-12-27
+
+- 与 v0.34.3 相比无代码差异（版本号/打包变更）
+
 ## [v0.34.3] — 2026-12-27
 
 ### 修复(logredact)：凭证词表两面收编 + cookie/session 键族 + vendor 前缀补项
