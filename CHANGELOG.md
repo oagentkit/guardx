@@ -2,6 +2,16 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.6] — 2026-12-28
+
+### 修复(logredact)：指针命名 string 反射下探还型——MaskValue/RedactValue 不再漏掩漏脱敏
+
+walkReflect / redactReflect 的 reflect.Pointer 分支：字符串叶子返回裸 string，
+对「指针指向命名 string」（type HostID string / type Password string）时
+AssignableTo 为 false，兜底 return v 把原文指针原样返回——MaskValue 漏掩、
+UnmaskValue 不回填、RedactValue 凭据原文落盘。与同包 walkAssignable 的
+string→命名 string Convert 还型判据对齐，两处同改并补回归测试。
+
 ## [v0.34.5] — 2026-12-28
 
 ### 修复(egress)：ipv6SpecialUse 补齐 3 段新 IPv6 特殊用途前缀并由 urlguard 单源派生测试守门
