@@ -3,7 +3,6 @@ package sandbox
 import (
 	"cmp"
 	"context"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -32,17 +31,7 @@ func NewRegistry() *Registry { return &Registry{} }
 // nil 指针）。只判 p == nil 会放行 typed-nil，随后 p.ID() 在 nil 接收者上
 // 解引用——装配期就 panic 进调用方 goroutine；与 invoke.isNilStage 同判据
 // （guardx#163），本包此前漏了这层（审计 2026-12-11）。
-func isNilProvider(p Provider) bool {
-	if p == nil {
-		return true
-	}
-	rv := reflect.ValueOf(p)
-	switch rv.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
-		return rv.IsNil()
-	}
-	return false
-}
+func isNilProvider(p Provider) bool { return isNilValue(p) }
 
 // Register 登记一个后端。
 //

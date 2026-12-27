@@ -176,6 +176,12 @@ func (s EgressSpec) SatisfiedVerdict(provider any) (EgressVerdict, error) {
 			Detail:   "未要求出站限制",
 		}, nil
 	}
+	// typed-nil 后端与「未声明能力面」同判：接口非 nil、持有 nil 指针时，
+	// 类型断言会命中然后在该 nil 接收者的方法里 panic（本函数参数是 any，
+	// 没有登记簿那道过滤）。
+	if isNilValue(provider) {
+		return EgressVerdict{Mode: s.Mode}, fmt.Errorf("egress: 后端未声明出口能力，无法兑现 %s（沉默按最弱处理）", s.Mode)
+	}
 
 	// 实测证据优先于自报声明。
 	if v, ok := provider.(EgressVerifier); ok {
