@@ -772,7 +772,7 @@ func mixedGlobContent(content string) bool {
 func faceMatch(face subjectFace, content, prefix string, isPrefix, mixedGlob bool, pol Behavior) bool {
 	if pol == Allow {
 		for _, seg := range face {
-			if hasCommandSubstitution(seg) || hasRedirect(seg) || hasSelfDispatch(seg) || !segMatch(content, prefix, isPrefix, mixedGlob, seg) {
+			if hasCommandSubstitution(seg) || hasRedirect(seg) || hasSelfDispatch(seg) || !segmentMatchesRule(content, prefix, isPrefix, mixedGlob, seg) {
 				return false
 			}
 		}
@@ -781,11 +781,26 @@ func faceMatch(face subjectFace, content, prefix string, isPrefix, mixedGlob boo
 	for _, seg := range face {
 		// 不可核对裸 shell 段（guardx#341：脚本体来自 stdin/管道/脚本文件，
 		// 以及 . / source）：deny/ask 侧与命令替换/自派发同向，视同命中。
-		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) || segMatch(content, prefix, isPrefix, mixedGlob, seg) {
+		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) || segmentMatchesRule(content, prefix, isPrefix, mixedGlob, seg) {
 			return true
 		}
 	}
 	return false
+}
+
+// segmentMatchesRule 单段按规则匹配：原文与其「匹配用归一」文本各测一次，
+// 任一命中即命中（guardx#340）。
+//
+// 规则匹配此前只对段原文做前缀/通配核对；参数区的引号/反斜杠/续行与命令词
+// 大小写没有归一（#321 只归了一命令词），导致 bash 视为同一命令的写法
+// （rm "-rf" /、rm -"r"f /、rm 续行 -rf /、RM -rf /）对前缀与通配两种 deny
+// 写法同时失配。归一文与本段语义等价，双向（deny/ask 与 allow）同一判定。
+func segmentMatchesRule(content, prefix string, isPrefix, mixedGlob bool, seg string) bool {
+	if segMatch(content, prefix, isPrefix, mixedGlob, seg) {
+		return true
+	}
+	norm := normalizeMatchSegment(seg)
+	return norm != seg && segMatch(content, prefix, isPrefix, mixedGlob, norm)
 }
 
 // segMatch 单段匹配：`p:*` 前缀（空白边界；前缀含 `*` 的混用形态退化见

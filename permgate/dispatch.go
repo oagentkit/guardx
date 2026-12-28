@@ -431,12 +431,12 @@ func unwrapDispatchOne(seg string, depth int) (string, bool) {
 			return payload, true
 		}
 		// env -S/--split-string：值载荷本身即待执行命令行（GNU env 语义）。
-		// 载荷可解成派发器形态时，把拼好的内层命令行作为解包结果返回；
-		// 解不成派发器则维持原样，退回既有 skipPrefixArgs 路径。
-		if payload, ok := splitFlagPayload(seg, toks, start, prof); ok {
-			if _, ok := unwrapDispatchOne(payload, depth+1); ok {
-				return payload, true
-			}
+		// 取到非空载荷即把拼好的内层命令行作为解包结果返回——不再要求载荷
+		// 先解得出派发器形态：载荷是普通命令（env -S 'rm -rf /'）时同样
+		// 必须成为独立段（guardx#339）；载荷是派发器时由 unwrapDispatchDepth
+		// 下一层继续剥（env -S "bash -c '…'" 照样解到最内层）。
+		if payload, ok := splitFlagPayload(seg, toks, start, prof); ok && payload != "" {
+			return payload, true
 		}
 		next, ok := skipPrefixArgs(seg, toks, start, prof)
 		if !ok {
@@ -1211,6 +1211,85 @@ func cFlagCluster(t string) bool {
 // → 取 basename（/bin/bash、./bash 归一）。
 func dispatchName(tok string) string {
 	return normalizeCommandWord(shellWordValue(tok))
+}
+
+// normalizeMatchSegment 段文本的「匹配用归一」（guardx#340）：产出一份与段
+// 语义等价、可直接拿去做前缀/通配核对的文本。规则匹配此前只核对原文，
+// bash 视为同一命令的写法因引号/续行/大小写残留而失配：
+//
+//  1. 去续行：引号外与双引号内的 `\<换行>` 是 shell 续行（剥除；单引号内字面保留）；
+//  2. 逐 token 按外层 shell 语义脱壳（shellWordValue：`rm "-rf" /` →
+//     `rm -rf /`、`rm -"r"f /` → `rm -rf /`），再以单空格重拼；
+//  3. 命令词（首 token）小写（大小写不敏感文件系统上 RM 即 rm）。
+//
+// 本函数只服务匹配（不改段面输出）；无可归一时返回原文。
+func normalizeMatchSegment(seg string) string {
+	toks := lexSegTokens(seg)
+	if len(toks) == 0 {
+		return seg
+	}
+	words := make([]string, 0, len(toks))
+	for _, t := range toks {
+		w := shellWordValue(stripLineContinuations(seg[t.start:t.end]))
+		if w == "" {
+			continue
+		}
+		words = append(words, w)
+	}
+	if len(words) == 0 {
+		return seg
+	}
+	words[0] = strings.ToLower(words[0])
+	return strings.Join(words, " ")
+}
+
+// stripLineContinuations 剥掉词元里的 `\<换行>` 续行（guardx#340）：单引号内
+// 是字面（保留）；双引号内与引号外的反斜杠续行删去；其余反斜杠转义原样保留
+// （交给 shellWordValue 按外层 shell 语义脱壳）。
+func stripLineContinuations(tok string) string {
+	var b strings.Builder
+	b.Grow(len(tok))
+	inSingle, inDouble := false, false
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		switch {
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			}
+			b.WriteByte(c)
+		case inDouble:
+			if c == '\\' && i+1 < len(tok) {
+				if tok[i+1] == '\n' {
+					i++ // 双引号内续行：删
+					continue
+				}
+				b.WriteByte(c)
+				b.WriteByte(tok[i+1])
+				i++
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			b.WriteByte(c)
+		case c == '\\' && i+1 < len(tok) && tok[i+1] == '\n':
+			i++ // 引号外续行：删
+		case c == '\'':
+			inSingle = true
+			b.WriteByte(c)
+		case c == '"':
+			inDouble = true
+			b.WriteByte(c)
+		case c == '\\' && i+1 < len(tok):
+			b.WriteByte(c)
+			b.WriteByte(tok[i+1])
+			i++
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // normalizeCommandWord 已脱壳命令词的归一：小写 + 取 basename。
