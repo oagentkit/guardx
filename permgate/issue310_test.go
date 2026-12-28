@@ -36,20 +36,30 @@ func TestEnvSplitStringPayloadUnwrapped(t *testing.T) {
 	}
 }
 
-// 负对照：载荷不是派发器形态（或 -S 值残缺）时维持原样——不凭空多并段。
-func TestEnvSplitStringNonDispatchKeepsSegments(t *testing.T) {
-	cases := []string{
-		`env -S "echo hi"`,
-		`env -S "bash"`,
-		`env -S "bash -c"`,
-		`env --split-string "ls -la"`,
-		`env -S`,
+// 载荷不是派发器形态时（guardx#339 起）同样作为独立段并入——env -S 的载荷
+// 就是待 exec 的命令行，普通命令也不例外；只有 -S 值残缺/空载荷才维持原样。
+func TestEnvSplitStringNonDispatchPayloadBecomesSegment(t *testing.T) {
+	cases := []struct {
+		cmd  string
+		want string
+	}{
+		{`env -S "echo hi"`, "echo hi"},
+		{`env -S "bash"`, "bash"},
+		{`env -S "bash -c"`, "bash -c"},
+		{`env --split-string "ls -la"`, "ls -la"},
+		{`env -S 'rm -rf /'`, "rm -rf /"},
+		{`env -S'rm -rf /'`, "rm -rf /"},
+		{`env --split-string='rm -rf /'`, "rm -rf /"},
 	}
-	for _, cmd := range cases {
-		segs := UnwrapDispatch(cmd)
-		if len(segs) != 1 || segs[0] != cmd {
-			t.Errorf("非派发载荷 %q 应维持单段原样，实得 %q", cmd, segs)
+	for _, c := range cases {
+		segs := UnwrapDispatch(c.cmd)
+		if !segsContain(segs, c.want) {
+			t.Errorf("env -S 普通命令载荷 %q 应含独立段 %q，实得 %q", c.cmd, c.want, segs)
 		}
+	}
+	// -S 值残缺（无载荷）：维持单段原样，不凭空多并段。
+	if segs := UnwrapDispatch("env -S"); len(segs) != 1 || segs[0] != "env -S" {
+		t.Errorf(`env -S 应维持单段原样，实得 %q`, segs)
 	}
 }
 

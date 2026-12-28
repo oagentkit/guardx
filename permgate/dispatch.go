@@ -391,12 +391,12 @@ func unwrapDispatchOne(seg string, depth int) (string, bool) {
 			return payload, true
 		}
 		// env -S/--split-string：值载荷本身即待执行命令行（GNU env 语义）。
-		// 载荷可解成派发器形态时，把拼好的内层命令行作为解包结果返回；
-		// 解不成派发器则维持原样，退回既有 skipPrefixArgs 路径。
-		if payload, ok := splitFlagPayload(seg, toks, start, prof); ok {
-			if _, ok := unwrapDispatchOne(payload, depth+1); ok {
-				return payload, true
-			}
+		// 取到非空载荷即把拼好的内层命令行作为解包结果返回——不再要求载荷
+		// 先解得出派发器形态：载荷是普通命令（env -S 'rm -rf /'）时同样
+		// 必须成为独立段（guardx#339）；载荷是派发器时由 unwrapDispatchDepth
+		// 下一层继续剥（env -S "bash -c '…'" 照样解到最内层）。
+		if payload, ok := splitFlagPayload(seg, toks, start, prof); ok && payload != "" {
+			return payload, true
 		}
 		next, ok := skipPrefixArgs(seg, toks, start, prof)
 		if !ok {
