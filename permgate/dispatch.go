@@ -49,7 +49,9 @@ const MaxDispatchDepth = 3
 //   - 前缀派发器链：`env` / `sudo` / `nohup` / `setsid`
 //     （env FOO=1 bash -c …、sudo -u nobody bash -c …）——前缀自身不执行内核、
 //     只修饰执行环境，剥到内核派发器再解；
-//   - 前导环境赋值：`FOO=1 bash -c 'cmd'`。
+//   - 前导环境赋值：`FOO=1 bash -c 'cmd'`；
+//   - 延迟派发器：`eval` / `trap '<body>' SIGNAL` / `alias NAME='<body>'` 的
+//     命令体按脚本体并入段面（guardx#344）。
 //
 // # 返回形态与消费纪律
 //
@@ -552,6 +554,8 @@ func unwrapDispatchOne(seg string, depth int) (string, bool) {
 		return trimSymmetricQuotes(inner), true
 	case name == "trap":
 		return unwrapTrap(seg, toks, i+1)
+	case name == "alias":
+		return unwrapAlias(seg, toks, i+1)
 	case shellDispatchNames[name]:
 		if script, ok := unwrapShellC(seg, toks, i+1); ok {
 			return script, true
@@ -819,6 +823,52 @@ func unwrapTrap(seg string, toks []segTok, j int) (string, bool) {
 		return "", false // 空串 / "-"（复位 trap）不是可执行脚本体
 	}
 	return script, true
+}
+
+// unwrapAlias 提取 alias 定义的命令体（guardx#344）：`alias [-p] NAME=VALUE…`
+// 每个 NAME=<引号包裹的 body> 的 body 是延迟到别名使用时才求值的命令文本（与
+// trap/eval 同构）——`alias x='rm -rf'; x /` 的 rm -rf 只存在于引号里。多段
+// body 以分号接成一个内层命令行交给下一层递归拆段（每个 body 都是独立段）。
+// 非 NAME=VALUE（`alias` 查询、`alias -p` 列表）或空 body 返回 false。
+func unwrapAlias(seg string, toks []segTok, j int) (string, bool) {
+	var bodies []string
+	for ; j < len(toks); j++ {
+		raw := seg[toks[j].start:toks[j].end]
+		if raw == "--" || (strings.HasPrefix(raw, "-") && len(raw) > 1) {
+			continue // -p：列出模式，无命令体
+		}
+		name, val, ok := strings.Cut(raw, "=")
+		if !ok || !isShellName(name) {
+			continue
+		}
+		body := strings.TrimSpace(shellWordValue(val))
+		if body == "" {
+			continue
+		}
+		bodies = append(bodies, body)
+	}
+	if len(bodies) == 0 {
+		return "", false
+	}
+	return strings.Join(bodies, "; "), true
+}
+
+// isShellName 报告 s 是否为合法 shell 变量/别名名（字母或下划线开头，
+// 组成 [A-Za-z0-9_]）。
+func isShellName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case c >= '0' && c <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // shellReservedPrefixes 段首一元保留字（guardx#319）：其后即真实命令。
