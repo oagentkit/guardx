@@ -1,12 +1,31 @@
 // Package logredact 日志/审计载荷凭据脱敏：连接串/URL/头中的凭据在落日志前模式化打码。
 // 与 fence（Markdown/HTML 注入卫生）正交——本包打码凭据。
 //
+// # 边界：只做凭据类，与 PII 分工（guardx#345）
+//
+// 本包只识别**凭据类**（密码/密钥/令牌/连接串/认证头/webhook 路径 token 等）。
+// 个人信息识别面（手机号、身份证号、银行卡号等）归 oekit/pkg/pii 负责，**不在本包**；
+// 审计链（oagentkit/obs）以本包为单源 logredact，因此**不包含**个人信息识别面——
+// 这是既定分工，不是遗漏。需要 PII 掩码的出口须在消费方叠加 pii（或显式声明的
+// 例外条款），不要在本包内置地区/产品口径的值模式规则（ValueOptions.ExtraRules
+// 只提供注入缝，不替消费方拍板）。
+//
 // 生命周期: Experimental——未过一个 minor 无 breaking 窗口（api-compat.md 晋级条件一），初值如实记为不承诺兼容。
 //
-// 规则表是**公开且可组合**的：Rules() 给出内置表副本，RedactWith / NewRedactor
-// 接受调用方自己的扩展规则。下游各家的凭据形态不一样（厂商前缀族、裸 hex、
-// 任意 scheme 的 URL…），把表关在包内就等于逼下游**重写一整份脱敏器**，
-// 或在后面串第二道——两道顺序敏感、掩码风格还不一致。
+// # 规则表公开且可组合（扩展点）
+//
+// Rules() 给出内置表副本，RedactWith / NewRedactor 接受调用方自己的扩展规则。
+// 下游各家的凭据形态不一样（厂商前缀族、裸 hex、任意 scheme 的 URL、宿主自有
+// webhook 路径…），把表关在包内就等于逼下游**重写一整份脱敏器**，或在后面串
+// 第二道——两道顺序敏感、掩码风格还不一致。厂商前缀永远枚举不全（guardx#326/
+// #345 的教训）：新增 vendor 前缀或宿主路径不必改本包，追加一条 Rule 即可——
+// 文本面走 RedactWith / NewRedactor，结构化面的字符串叶子走
+// ValueOptions.ExtraRules（同一「先内置、后扩展」顺序），键名面走
+// ValueOptions.KeyTokens / IsCredentialKey。
+//
+// 新增内置凭证词时必须**两侧一起改**：文本面的 credentialSuffixGeneral 与
+// JSON 键名面的 jsonCredentialSuffixGeneral（测试
+// TestIssue345CredentialWordlistParity 把这条约定钉成夹具，单侧改动即红）。
 package logredact
 
 import (
@@ -232,9 +251,36 @@ var builtinRules = []Rule{
 		// 对 `key=****` 的二次替换是幂等的）。
 		// glpat-（GitLab PAT，guardx#57：v0.19.0 实测泄漏）；AIza（Google API
 		// key，官方格式 AIza+35 位，guardx#75 收编，{30,} 容截断残段）。
+		// 国产云 AccessKey 前缀（guardx#345，消费面：obs 审计链 + tools/ptc stderr
+		// + 工单外发）：阿里云 LTAI（官方 24 位；issue 实测样本
+		// `AccessKeyId=LTAI5tBcRcFExample1234` 为 22 位，{12,} 容错覆盖该样本与
+		// 16 位以上截断残段）、腾讯云 AKID（issue 口径 40 位，{24,} 容截断与较短
+		// 历史形态）、火山引擎 AKLT（{12,} 容错）。三家前缀各异、词表容错取
+		// 「宁可多掩一截，不漏原文」——over-mask 是安全方向。华为云 AK 无固定
+		// 前缀不可枚举（issue 已说明）；宿主自有厂商前缀经扩展点注入自己的 Rule
+		// （见包文档「规则表公开且可组合」一节），厂商前缀永远枚举不全（#326/#345）。
 		Name: "vendor-token-prefix",
-		Re:   regexp.MustCompile(`\b(sk-ant-[A-Za-z0-9_-]{16,}|sk-(?:proj|svcacct|None)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b`),
+		Re:   regexp.MustCompile(`\b(sk-ant-[A-Za-z0-9_-]{16,}|sk-(?:proj|svcacct|None)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|LTAI[A-Za-z0-9]{12,}|AKID[A-Za-z0-9]{24,}|AKLT[A-Za-z0-9]{12,})\b`),
 		Repl: "****",
+	},
+	{
+		// 飞书/Lark webhook 路径段 token（guardx#345）：
+		// `https://open.feishu.cn/open-apis/bot/v2/hook/<uuid>` 的路径 token 是
+		// 凭据（持有 URL 即可向群机器人发消息），此前原样落盘。锚点是**宿主无关**
+		// 的完整特征路径 `/open-apis/bot/v2/hook/`：飞书 CN（open.feishu.cn）、
+		// Lark 国际（open.larksuite.com / open.larkoffice.com）及企业代理的同路径
+		// 形态一并覆盖。scheme/host/path 由 $1 保留，只把 token 换成 ****
+		// （`.../hook/****`）。access log 里可能只有相对路径
+		// （`POST /open-apis/bot/v2/hook/<uuid> HTTP/1.1`），第二支兜住。
+		// 不误伤普通 URL 路径：只认这一条精确路径（/hook/、/webhook/、
+		// /api/v2/hook/、/open-apis/bot/v2/message/ 等都不命中）；token 为
+		// [A-Za-z0-9_-]+（UUID 含连字符、32 位裸 hex 与截断残段整体吞掉），
+		// `.../hook/` 无 token 不命中。钉钉 `?access_token=` 与企微 `?key=` 已由 kv
+		// 规则兜住，不在此重复。
+		// 宿主自有 webhook 路径（非飞书形态）经扩展点注入自己的 Rule。
+		Name: "webhook-path-token",
+		Re:   regexp.MustCompile(`(?i)(\bhttps?://[^\s"'<>]+?/open-apis/bot/v2/hook/|(?:^|[\s"'<>(=])/open-apis/bot/v2/hook/)[A-Za-z0-9_-]+`),
+		Repl: "$1****",
 	},
 	{
 		// 长十六进制（guardx#75 收编，agent-memory 生产实证）：裸 hex ≥32 是
