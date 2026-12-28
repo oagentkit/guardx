@@ -323,25 +323,112 @@ var dispatchPrefixes = map[string]prefixProfile{
 			"-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"), operands: 1},
 	// parallel [OPTION] COMMAND …：-j/--jobs 等值旗常见，--bar 是布尔旗。
 	"parallel": {bools: setOf("--bar"), values: setOf("-j", "--jobs", "--load", "-S", "--sshlogin", "--joblog")},
-	// setarch [OPTION] [ARCH] COMMAND …（列出的 --addr-no-randomize 是布尔旗）。
-	"setarch": {bools: setOf("-R", "--addr-no-randomize", "-L", "--addr-compat-layout", "-B", "--32bit", "-F", "--fq")},
+	// setarch [OPTION] [ARCH] COMMAND …（guardx#342）：ARCH 是可选的架构位置
+	// 操作数（util-linux 按已知架构名判定首参数是 ARCH 还是 COMMAND；
+	// `setarch linux64 rm -rf /` 与 `setarch -R rm -rf /` 都要定位到 rm）。
+	// archOperands 是已知架构名白名单，命中且其后还有 token 才按操作数跳过。
+	"setarch": {bools: setOf("-R", "--addr-no-randomize", "-L", "--addr-compat-layout", "-B", "--32bit", "-F", "--fq"),
+		archOperands: setOf("linux32", "linux64", "i386", "i486", "i586", "i686", "x86_64", "amd64", "ia64", "alpha",
+			"arm", "armv7l", "armv8l", "arm64", "aarch64", "ppc", "ppc64", "ppc64le", "powerpc", "s390", "s390x",
+			"sparc", "sparc64", "mips", "mips64", "riscv32", "riscv64", "loongarch32", "loongarch64",
+			"parisc", "parisc64", "sh", "sh4", "hppa", "m68k", "xtensa", "cris")},
 	// exec [-cl] [-a name] COMMAND …（shell 内建前缀，guardx#321）。
 	"exec": {bools: setOf("-c", "-l"), values: setOf("-a")},
 	// command [-p] COMMAND …：-v/-V 只查询、不执行（lookup，不解包）。
 	"command": {bools: setOf("-p"), lookup: setOf("-v", "-V")},
-	// docker 全局选项 → 子命令：只认 exec（容器内执行）；其他子命令不是
-	// shell 命令（docker rm 不是 rm），不得按透传前缀解包。
-	"docker": {bools: setOf("--tls", "--tlsverify"),
-		values: setOf("-H", "--host", "--context", "-c", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"),
+	// —— 第二批透传前缀（guardx#342）：跟踪/剖析、提权、沙箱/命名空间、容器/服务。
+	// strace [OPTIONS] COMMAND [ARG…]：跟踪器透传执行内核。
+	"strace": {bools: setOf("-f", "-ff", "-q", "--quiet", "--follow-forks", "-y", "-yy", "-v", "-c", "-C", "-i", "-k", "-t", "-tt", "-ttt", "-r", "-T", "-x", "-xx", "-z", "-Z"),
+		values: setOf("-e", "--trace", "-o", "--output", "-s", "--string-limit", "-u", "--user", "-p", "--attach", "-E", "--env", "-P", "--trace-path", "--status", "--columns")},
+	// ltrace [OPTIONS] COMMAND [ARG…]
+	"ltrace": {bools: setOf("-f", "--follow", "-S", "-r", "-t", "-tt", "-i", "-T", "--indent"),
+		values: setOf("-e", "--expr", "-o", "--output", "-s", "--max-string", "-u", "--user", "-p", "--pid", "-a", "--align", "-l", "--library", "-n", "--handlers", "-D", "--debug", "-F", "--config")},
+	// valgrind [valgrind-options] PROGRAM [ARG…]：选项多为 --k=v 单 token，未登记旗按单 token 略过。
+	"valgrind": {bools: setOf("-q", "--quiet", "-v", "--verbose")},
+	// perf [OPTIONS] SUBCOMMAND [OPTIONS] COMMAND…：首个位置操作数是子命令（stat/record/…）。
+	"perf": {operands: 1, bools: setOf("-a", "--all-cpus", "-v", "--verbose", "-i", "--no-inherit", "-q", "--quiet", "--stdio", "--no-buffering"),
+		values: setOf("-e", "--event", "-C", "--cpu", "-F", "--freq", "-c", "--count", "-p", "--pid", "-t", "--tid", "-o", "--output", "--control", "--filter", "--sort")},
+	// pkexec [OPTIONS] PROGRAM [ARG…]（polkit 提权执行）
+	"pkexec": {bools: setOf("--disable-internal-agent", "--keep-cwd", "--version"),
+		values: setOf("--user", "-u")},
+	// run0 [OPTIONS] COMMAND [ARG…]（systemd 提权执行）
+	"run0": {bools: setOf("-i", "--interactive", "--pty", "--background", "--no-ask-password", "--no-pager", "-q", "--quiet", "--collect", "--wait", "-t"),
+		values: setOf("-u", "--user", "-M", "--machine", "-D", "--directory", "--chdir", "--nice", "-E", "--setenv", "-p", "--property", "--service-type", "--description", "--unit", "--slice", "--group", "-g", "--uid")},
+	// setpriv [OPTIONS] PROGRAM [ARG…]（--reuid=0 这类内联旗按未登记旗单 token 略过）
+	"setpriv": {bools: setOf("--clear-groups", "--no-new-privs", "--reset-env", "--dump", "-d", "--nnp", "--keep-groups"),
+		values: setOf("--reuid", "--regid", "--ruid", "--rgid", "--euid", "--egid", "--groups", "--inh-caps", "--ambient-caps", "--bounding-set", "--securebits", "--selinux-label", "--apparmor-profile", "--landlock-access", "--ptracer-pid", "--pdeathsig")},
+	// firejail [OPTIONS] PROGRAM [ARG…]：选项多为 --k=v 单 token，未登记旗按单 token 略过。
+	"firejail": {},
+	// bwrap [OPTIONS] COMMAND…：--bind/--ro-bind/--dev-bind 与 --symlink/--setenv 吃两个值参数（pairs）。
+	"bwrap": {bools: setOf("--unshare-all", "--share-net", "--unshare-pid", "--unshare-net", "--unshare-uts", "--unshare-ipc",
+		"--unshare-user", "--unshare-user-try", "--unshare-cgroup", "--unshare-cgroup-try", "--die-with-parent", "--new-session",
+		"--as-pid-1", "--clearenv", "--disable-userns", "--assert-userns-disabled"),
+		pairs: setOf("--bind", "--ro-bind", "--dev-bind", "--ro-bind-try", "--dev-bind-try", "--bind-try", "--symlink", "--setenv"),
+		values: setOf("--tmpfs", "--proc", "--dev", "--mqueue", "--dir", "--chdir", "--uid", "--gid", "--hostname", "--seccomp",
+			"--add-seccomp-fd", "--file", "--bind-data", "--ro-bind-data", "--exec-label", "--file-label", "--lock-file", "--sync-fd",
+			"--userns", "--userns2", "--pidns", "--cap-add", "--cap-drop")},
+	// nsenter [options] [program [arguments]]：-t/--target 吃目标 pid，其余命名空间开关是布尔旗。
+	"nsenter": {bools: setOf("-m", "--mount", "-u", "--uts", "-i", "--ipc", "-n", "--net", "-p", "--pid", "-U", "--user", "-C", "--cgroup", "-T", "--time",
+		"-r", "--root", "-w", "--wd", "--preserve-credentials", "-F", "--no-fork", "-f", "--fork"),
+		values: setOf("-t", "--target", "-S", "--setuid", "-G", "--setgid")},
+	// systemd-run [OPTIONS...] COMMAND [ARGS...]
+	"systemd-run": {bools: setOf("--user", "--system", "--scope", "--service", "--wait", "--pty", "-t", "--pipe", "-P", "--same-dir", "-d", "--collect",
+		"--no-block", "--no-ask-password", "--quiet", "-q", "--remain-after-exit", "--send-sighup", "--background", "--no-pager", "--expand-environment"),
+		values: setOf("-u", "--unit", "-p", "--property", "--service-type", "--description", "--slice", "-E", "--setenv", "--uid", "--gid",
+			"-H", "--host", "-M", "--machine", "--working-directory", "--nice", "--on-active", "--on-boot", "--on-startup",
+			"--on-unit-active", "--on-unit-inactive", "--timer-property")},
+	// podman 全局选项 → 子命令 exec（容器内执行）；未登记子命令不解包。
+	"podman": {bools: setOf("--debug", "--syslog", "--remote", "-r"),
+		values: setOf("--url", "--root", "--runroot", "--storage-driver", "--storage-opt", "--runtime", "--conmon", "--cgroup-manager",
+			"--events-backend", "--tmpdir", "--log-level", "-l", "--hooks-dir", "--identity", "--module"),
 		sub: map[string]prefixProfile{"exec": {operands: 1,
 			bools:  setOf("-i", "--interactive", "-t", "--tty", "-d", "--detach", "--privileged", "-P", "--publish-all"),
-			values: setOf("-e", "--env", "-u", "--user", "-w", "--workdir", "--name", "--env-file", "--network", "--entrypoint", "-v", "--volume", "--mount", "--platform")}}},
+			values: setOf("-e", "--env", "-u", "--user", "-w", "--workdir", "--name", "--env-file", "--network", "--entrypoint", "-v", "--volume", "--mount", "--platform", "--detach-keys")}}},
+	// nerdctl 全局选项 → 子命令 exec
+	"nerdctl": {bools: setOf("--debug"),
+		values: setOf("-a", "--address", "-n", "--namespace", "--snapshotter", "--data-root", "--hosts-dir", "--cni-path", "--cni-netconfpath", "--cgroup-manager", "--log-level", "-l"),
+		sub: map[string]prefixProfile{"exec": {operands: 1,
+			bools:  setOf("-i", "--interactive", "-t", "--tty", "-d", "--detach", "--privileged", "-P", "--publish-all"),
+			values: setOf("-e", "--env", "-u", "--user", "-w", "--workdir", "--name", "--env-file", "--network", "--entrypoint", "-v", "--volume", "--mount", "--platform", "--detach-keys")}}},
+	// ctr [global options] tasks exec [flags] CONTAINER [COMMAND]：两级子命令（tasks → exec）。
+	"ctr": {bools: setOf("--debug"),
+		values: setOf("-a", "--address", "--connect-timeout", "-n", "--namespace", "--timeout"),
+		sub: map[string]prefixProfile{"tasks": {sub: map[string]prefixProfile{"exec": {operands: 1,
+			bools:  setOf("-t", "--tty"),
+			values: setOf("--exec-id", "--fifo-dir", "--cgroup", "--user", "-r", "--rootfs", "--pid-file", "--env", "-e")}}}}},
+	// crictl [global options] exec [options] CONTAINER COMMAND
+	"crictl": {bools: setOf("-D", "--debug", "-v", "--version"),
+		values: setOf("-r", "--runtime-endpoint", "-i", "--image-endpoint", "-t", "--timeout", "-c", "--config"),
+		sub: map[string]prefixProfile{"exec": {operands: 1,
+			bools:  setOf("-i", "--stdin", "-t", "--tty", "-s", "--sync"),
+			values: setOf("--timeout")}}},
+	// docker 全局选项 → 子命令：只认 exec（容器内执行）与 run（容器启动）；其他
+	// 子命令不是 shell 命令（docker rm 不是 rm），不得按透传前缀解包。
+	"docker": {bools: setOf("--tls", "--tlsverify"),
+		values: setOf("-H", "--host", "--context", "-c", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"),
+		sub: map[string]prefixProfile{
+			"exec": {operands: 1,
+				bools:  setOf("-i", "--interactive", "-t", "--tty", "-d", "--detach", "--privileged", "-P", "--publish-all"),
+				values: setOf("-e", "--env", "-u", "--user", "-w", "--workdir", "--name", "--env-file", "--network", "--entrypoint", "-v", "--volume", "--mount", "--platform")},
+			// docker run [OPTIONS] IMAGE [COMMAND] [ARG...]（guardx#342）：IMAGE 是
+			// 位置操作数，其后首个非选项 token 即容器内命令（docker run --rm alpine rm …）。
+			"run": {operands: 1,
+				bools: setOf("-d", "--detach", "-i", "--interactive", "-t", "--tty", "--rm", "--privileged", "--init", "--read-only",
+					"-P", "--publish-all", "--sig-proxy", "--no-healthcheck", "--oom-kill-disable"),
+				values: setOf("-v", "--volume", "--mount", "-e", "--env", "--env-file", "-p", "--publish", "--name", "-u", "--user",
+					"-w", "--workdir", "--entrypoint", "--network", "--net", "--platform", "--restart", "--label", "-l", "--log-driver",
+					"--log-opt", "--add-host", "--cap-add", "--cap-drop", "--device", "--dns", "--hostname", "-h", "--memory", "-m",
+					"--cpus", "--cpu-shares", "--pid", "--ipc", "--uts", "--userns", "--security-opt", "--tmpfs", "--volumes-from")}}},
 	// kubectl 全局选项 → 子命令 exec：POD 是位置操作数，-- 之后是容器内命令。
 	"kubectl": {values: setOf("-n", "--namespace", "--context", "--kubeconfig", "-s", "--server", "--cluster",
 		"--user", "--token", "--as", "--as-group"),
 		sub: map[string]prefixProfile{"exec": {operands: 1,
-			bools:  setOf("-i", "--stdin", "-t", "--tty", "-q", "--quiet"),
-			values: setOf("-c", "--container", "-f", "--filename", "--pod-running-timeout")}}},
+			bools: setOf("-i", "--stdin", "-t", "--tty", "-q", "--quiet"),
+			// kubectl 允许全局旗写在子命令之后（guardx#342）：-n/--namespace 及常见
+			// 全局值旗同样要登记，否则 `kubectl exec -n ns pod -- rm …` 的 POD
+			// 定位错位到 ns（内层段成了 `pod -- rm …`）。
+			values: setOf("-c", "--container", "-f", "--filename", "--pod-running-timeout",
+				"-n", "--namespace", "--context", "--kubeconfig", "-s", "--server", "--cluster", "--user", "--token", "--as", "--as-group")}}},
 }
 
 // prefixProfile 前缀派发器的参数档案（见 dispatchPrefixes）。
@@ -359,6 +446,14 @@ type prefixProfile struct {
 	// NEWROOT、flock 的锁文件、docker exec 的 CONTAINER、ssh 的 destination…）。
 	// 值旗/布尔旗不计数；-- 之后仍按此数跳过（跳过的是操作数不是选项）。
 	operands int
+	// pairs 是「吃两个独立值参数」的旗（bwrap --bind SRC DEST、--symlink SRC DEST、
+	// --setenv VAR VAL，guardx#342）：值旗只跳一个值，这类要连跳两个。
+	pairs map[string]bool
+	// archOperands 是「可选的已知取值位置操作数」白名单（setarch [ARCH] COMMAND，
+	// guardx#342）：下一个非旗 token 命中白名单且其后还有 token 才按操作数跳过
+	// ——`setarch linux64 rm …` 跳 linux64，`setarch rm …` 的 rm 不在白名单、
+	// 直接当内核（util-linux 按已知架构名判定首参数是否 ARCH）。
+	archOperands map[string]bool
 	// lookup 是「只做查询、不执行内核」的旗（command -v/-V、taskset -p）：
 	// 出现任一即整段不解包（把查询结果当执行段会误拦）。
 	lookup map[string]bool
@@ -549,6 +644,13 @@ func skipPrefixArgs(seg string, toks []segTok, j int, prof prefixProfile) (int, 
 				j++
 				continue
 			}
+			if prof.pairs[t] {
+				if j+2 >= len(toks) {
+					return 0, false // 双值旗残缺（缺 SRC/DEST 或 VAR/VAL）
+				}
+				j += 3
+				continue
+			}
 			if prof.values[t] {
 				if j+1 >= len(toks) {
 					return 0, false // 值旗悬空：内核定位不了
@@ -565,6 +667,12 @@ func skipPrefixArgs(seg string, toks []segTok, j int, prof prefixProfile) (int, 
 		}
 		if operands > 0 {
 			operands--
+			j++
+			continue
+		}
+		// 可选已知取值位置操作数（setarch [ARCH] COMMAND，guardx#342）：命中白名单
+		// 且其后还有 token 才按操作数跳过。
+		if len(prof.archOperands) > 0 && j+1 < len(toks) && prof.archOperands[strings.ToLower(shellWordValue(t))] {
 			j++
 			continue
 		}
