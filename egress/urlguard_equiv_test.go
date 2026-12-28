@@ -102,6 +102,17 @@ var urlguardCorpus = []corpusEntry{
 	{"http://1.2.3/", true, true, ""}, // 短形态（inet_aton 末段补齐）
 	{"http://0/", true, true, ""},
 
+	// ── 词法硬化形态（guardx#346 同步 pkg/urlguard pkg#413/zone）──
+	{"http://127.0.0.1../", true, true, ""},      // 双尾点：剥全部尾点后判回环
+	{"http://127..0.0.1/", true, true, ""},       // 空段：exotic fail-closed
+	{"http://localhost../", true, true, ""},      // 双尾点 + localhost 域
+	{"http://127.0.0.1。/", true, true, ""},       // 全角尾分隔符：折叠后再剥尾点判回环
+	{"http://localhost。/", true, true, ""},       // 全角尾分隔符 + localhost 域
+	{"http://127.0.0.1%25eth0/", true, true, ""}, // IPv4 zone 残段：按 % 截断后判回环
+	{"http://127。0。0。1/", true, true, ""},        // 内部全角分隔符（原已知差异：egress 折叠齐备后一致）
+	{"http://１２７.0.0.1/", true, true, ""},        // 全角数字（折叠后判回环）
+	{"http://中文.com/", true, true, ""},           // 非 ASCII 折叠不掉 fail-closed（原已知差异：egress 已对齐）
+
 	// ── scheme 白名单 / userinfo 逃逸 / 空 host ──
 	{"file:///etc/passwd", true, true, ""},
 	{"ftp://example.com/", true, true, ""},
@@ -128,10 +139,6 @@ var urlguardCorpus = []corpusEntry{
 		"同上：.local 后缀 urlguard 阻断、egress 字面量层放行"},
 	{"http://api.localdomain/", false, true,
 		"同上：.localdomain 后缀 urlguard 阻断、egress 字面量层放行"},
-	{"http://127。0。0。1/", false, true,
-		"urlguard 做确定性折叠（U+3002 → .）后判回环；egress 词法守卫不含非 ASCII 折叠，按域名放行（解析层 fail-closed 兜底）"},
-	{"http://中文.com/", false, true,
-		"urlguard 对折叠不掉的非 ASCII host fail-closed；egress 字面量层放行域名（IDN 由调用方先做 punycode）"},
 	{"http://999.999.999.999/", true, false,
 		"四段纯十进制超范围：egress 按全数字段 exotic fail-closed 拒绝；urlguard 的 parseIPv4Part 无范围检查、四段全十进制不算 exotic，落到域名路径放行（该形态 inet_aton 也解不出，实际连不上）"},
 }
