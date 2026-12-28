@@ -866,6 +866,12 @@ func wildcardPrefixMatch(pattern, sub string) bool {
 //     （guardx#285）；
 //   - 反斜杠转义的 `\$`、`\“、`\${`、`\<(` 为字面（不计数）。
 func hasCommandSubstitution(seg string) bool {
+	// 命令词位置的不带花括号参数展开（guardx#343）：`X='rm -rf'; $X /` 的段
+	// `$X /` 自身不以规则前缀开头，只认 $(、${、反引号的展开面守门拦不住它。
+	// 只判命令词位置，参数位置的 `echo $HOME` / `ls $DIR` 不受影响。
+	if commandWordUnbracedExpansion(seg) {
+		return true
+	}
 	inSingle := false
 	inDouble := false
 	for i := 0; i < len(seg); i++ {
