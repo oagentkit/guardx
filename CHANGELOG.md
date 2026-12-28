@@ -2,6 +2,26 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.9] — 2026-12-28
+
+### 修复(logredact)：补齐国产云 AK 前缀、飞书 webhook 路径 token 与扩展点夹具（#345）
+
+- vendor-token-prefix 补齐国产云 AccessKey 前缀：阿里云 LTAI（容错覆盖
+  issue 样本 LTAI5tBcRcFExample1234）、腾讯云 AKID（40 位口径容错）、
+  火山引擎 AKLT；文本散文、kv、JSON 值与 RedactValue 四面命中
+- 新增 webhook-path-token 规则：飞书/Lark webhook 路径
+  /open-apis/bot/v2/hook/<token> 的路径 token 打码为 .../hook/****，
+  保留 scheme/host/path 结构，宿主无关覆盖 feishu/larksuite/larkoffice
+  及 access log 相对路径；不误伤普通 URL 路径
+- 包文档明确凭据类与 PII 的既定分工（PII 归 oekit/pkg/pii；审计链
+  obs 单源 logredact 不含个人信息识别面），并把 host/vendor 扩展点
+  （Rule 注入 / ValueOptions.ExtraRules / KeyTokens）写入文档
+- 新增 issue345 测试：国产云前缀与 webhook 正样本、文本/JSON/结构化
+  三面、幂等性、误杀面负样本（13 位毫秒时间戳、18 位订单号、带连字符
+  UUID、语义版本、IPv4、MOD 31-3 合法社会信用代码、ISBN、普通 URL
+  路径等）、扩展点验证、文本面与 JSON 键名面凭证词表一致性夹具
+Refs #345
+
 ## [v0.34.8] — 2026-12-28
 
 ### 修复(egressproxy)：单次生命周期与状态互斥，拒绝二次 Start 并封死 Close 后重启
