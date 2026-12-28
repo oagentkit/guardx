@@ -109,12 +109,14 @@ egress**（它不私补网段表），域名后缀层与 `urlguard` 的**已知�
 | 精确 host 钉版 | `WithExactHosts`（host:port authority 逐字） | 无 | `Policy.AllowHosts`（精确 + 通配，非 authority 钉版） |
 | 放行面表达 | 构造期豁免（`WithAllowPrivate` / `WithAllowCIDRs` / `WithAllowDomains`）+ 自定义策略钩子（`WithCheckIPFunc` / `WithCheckHostFunc`） | `Policy` 值（`AllowPrivate` / `AllowLoopback`）+ 具名组合（`PublicOnly` / `PrivateNoLoopback` / `SelfService`） | 白/黑名单 + 端口 + `Limited` 只读档 |
 | exotic IPv4 字面量（`0177.0.0.1` 等） | 拒（无条件，豁免不覆盖） | 拒（同口径） | 经 `egress` 同一套 |
-| 非 ASCII host（`127。0。0。1`、IDN） | 确定性折叠后判；折叠不掉 fail-closed 拒 | 字面量层放行（域名口径；解析层 fail-closed 兜底） | 同 `egress` |
+| 非 ASCII host（`127。0。0。1`、IDN） | 确定性折叠后判；折叠不掉 fail-closed 拒 | 同 `urlguard`（折叠后判；折叠不掉 fail-closed 拒） | 同 `egress` |
 | 约定域名后缀 | `localhost` / `.internal` / `.local` / `.localdomain` | 仅 localhost 域（字面量层） | 无（名单制） |
 
-已知差异（语义刻意不同，非段表漂移，语料测试逐条钉住）：约定后缀与非 ASCII
-host 的字面量层结论不同——`egress` 对域名**不解析**是其明示边界（解析层
+已知差异（语义刻意不同，非段表漂移，语料测试逐条钉住）：约定域名后缀的
+字面量层结论不同——`egress` 对域名**不解析**是其明示边界（解析层
 `CheckResolving` / `DialFunc` 兜底），选型时按「谁来解析」对号入座。
+非 ASCII host 与词法形态（多尾点、空段、全角尾分隔符、IPv4 zone 残段）两侧
+同口径（guardx#346 同步 urlguard pkg#413/zone），已进一致区。
 
 ### `netguard` 加在哪一层
 

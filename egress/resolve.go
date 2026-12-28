@@ -65,7 +65,12 @@ func CheckResolving(ctx context.Context, rawURL string, p Policy, r Resolver) ([
 // CheckHostResolving 校验 host，域名解析后全部结果逐个过 IP 策略
 // （语义与 fail-closed 口径见 CheckResolving）。
 func CheckHostResolving(ctx context.Context, host string, p Policy, r Resolver) ([]netip.Addr, error) {
-	h := normalizeHost(host)
+	h, ok := normalizeHostForGuard(host)
+	if !ok {
+		// 与 checkHost 同一口径（guardx#346）：折叠不掉的非 ASCII host
+		// fail-closed，不推给 resolver。
+		return nil, &BlockedError{Host: host, Reason: "非 ASCII host 无法确定性折叠（fail-closed）"}
+	}
 	if h == "" {
 		return nil, fmt.Errorf("egress: 空 host")
 	}
@@ -74,8 +79,9 @@ func CheckHostResolving(ctx context.Context, host string, p Policy, r Resolver) 
 		// 放行路径（AllowLoopback）与普通域名一样走解析，口径单一份。
 		return nil, &BlockedError{Host: h, Reason: "localhost 域"}
 	}
-	if addr, err := netip.ParseAddr(h); err == nil {
-		// IP 字面量：与 CheckHost 同一字面量判定，返回归一后地址供拨号钉住。
+	if addr, err := netip.ParseAddr(stripHostZone(h)); err == nil {
+		// IP 字面量：与 CheckHost 同一字面量判定（含 zone 残段截断，guardx#346），
+		// 返回归一后地址供拨号钉住。
 		effective, reason := addrPolicy(addr, p)
 		if reason != "" {
 			return nil, &BlockedError{Host: h, Addr: effective.String(), Reason: reason}

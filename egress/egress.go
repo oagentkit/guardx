@@ -155,7 +155,12 @@ func CheckHost(host string) error {
 }
 
 func checkHost(host string, p Policy) error {
-	h := normalizeHost(host)
+	h, ok := normalizeHostForGuard(host)
+	if !ok {
+		// 非 ASCII host 折叠不掉（guardx#346，对齐 urlguard fail-closed）：
+		// 看不懂的名字不猜它会被宽松解析器归一成什么，直接拒。
+		return &BlockedError{Host: host, Reason: "非 ASCII host 无法确定性折叠（fail-closed）"}
+	}
 	if h == "" {
 		return fmt.Errorf("egress: 空 host")
 	}
@@ -167,7 +172,7 @@ func checkHost(host string, p Policy) error {
 		}
 		return &BlockedError{Host: h, Reason: "localhost 域"}
 	}
-	addr, err := netip.ParseAddr(h)
+	addr, err := netip.ParseAddr(stripHostZone(h))
 	if err != nil {
 		// exotic IPv4 词法守卫（第九轮审计）：0x7f000001 / 127.1 / 0177.0.0.1
 		// 不被 netip 解析，但 cgo resolver（inet_aton 语义更宽）会解析为回环
@@ -207,13 +212,93 @@ func addrPolicy(addr netip.Addr, p Policy) (netip.Addr, string) {
 	return effective, ipv6Policy(effective, p)
 }
 
-// normalizeHost 小写/去空白/去 IPv6 括号/去尾点（DNS 大小写不敏感 + FQDN 尾点归一）。
+// normalizeHost 小写/去空白/去 IPv6 括号/去**全部**尾点（DNS 大小写不敏感 +
+// FQDN 尾点归一）。
+//
+// 剥全部尾点而不是只剥一个（guardx#346，对齐 oekit/pkg/urlguard pkg#413）：
+// `localhost..` / `127.0.0.1..` 这类多尾点名字不是合法域名（DNS 必失败），
+// 只剥一个会留下 `localhost.` / `127.0.0.1.` 再判——localhost 域判定与
+// netip.ParseAddr 双双落空 ⇒ 同一回环目标加一个尾点即从「拒」翻成「放」。
 func normalizeHost(host string) string {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
 		h = h[1 : len(h)-1]
 	}
-	return strings.TrimSuffix(h, ".")
+	return strings.TrimRight(h, ".")
+}
+
+// foldHostForGuard 对 host 做**确定性**折叠（与 oekit/pkg/urlguard 的
+// foldHostForGuard 同形，pkg#266/#413；guardx#346 同步）：
+//
+//   - 域分隔符 U+3002（。）、U+FF0E（．）、U+FF61（｡）→ "."
+//   - 全角数字 U+FF10–U+FF19 → 0-9
+//   - 全角拉丁字母 U+FF21–U+FF3A / U+FF41–U+FF5A → 小写 ASCII
+//   - 全角连字符 U+FF0D → "-"
+//
+// 其余非 ASCII 码点一律 ok=false——看不懂的名字不允许指向内网判定放行
+// （fail-closed），而不是猜它会被宽松解析器归一成什么。纯 ASCII 零开销直返。
+func foldHostForGuard(host string) (string, bool) {
+	ascii := true
+	for i := range len(host) {
+		if host[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return host, true
+	}
+	var b strings.Builder
+	b.Grow(len(host))
+	for _, r := range host {
+		switch {
+		case r < 0x80:
+			b.WriteRune(r)
+		case r == 0x3002 || r == 0xFF0E || r == 0xFF61:
+			b.WriteByte('.')
+		case r >= 0xFF10 && r <= 0xFF19:
+			b.WriteByte(byte('0' + r - 0xFF10))
+		case r >= 0xFF21 && r <= 0xFF3A:
+			b.WriteByte(byte('a' + r - 0xFF21))
+		case r >= 0xFF41 && r <= 0xFF5A:
+			b.WriteByte(byte('a' + r - 0xFF41))
+		case r == 0xFF0D:
+			b.WriteByte('-')
+		default:
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
+// normalizeHostForGuard 判定口径的完整 host 归一：normalizeHost（小写/去空白/
+// 去括号/剥全部尾点）→ 确定性折叠 → 再剥一次尾点；折叠不掉（含无法确定性
+// 映射的非 ASCII 码点）返回 ok=false，调用方 fail-closed。
+//
+// 二次剥尾点是必须的（urlguard checkHostLiteral 同形，pkg#413）：
+// `127.0.0.1。` 归一后是 `127.0.0.1.`——全角分隔符折叠成 "." 发生在剥点
+// 之后，产物不再剥点就留在 host 里，netip.ParseAddr 落空后只能靠 exotic
+// fail-closed 兜住，正确落点是「折叠后判回环」。
+func normalizeHostForGuard(host string) (string, bool) {
+	folded, ok := foldHostForGuard(normalizeHost(host))
+	if !ok {
+		return "", false
+	}
+	return strings.TrimRight(folded, "."), true
+}
+
+// stripHostZone 剥掉 host 的 zone 残段（`%eth0` / `%lo`，取 `%` 前地址部分）。
+//
+// netip.ParseAddr 只对 IPv6 接受 zone（`[::1%25lo]` 的 hostname 是 `::1%lo`），
+// 对带 zone 的 IPv4（`127.0.0.1%eth0`，URL 形态 `127.0.0.1%25eth0`）直接
+// 报错 ⇒ 落进 looksLikeExoticIPv4 的「含非数字段」分支判成域名放行
+// （guardx#346，对齐 pkg/urlguard stripIPv6Zone）。zone 只决定走哪块网卡，
+// 不改变「连的是哪个地址」——按 `%` 截断后取地址部分交给 IP 判定。
+func stripHostZone(host string) string {
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		return host[:i]
+	}
+	return host
 }
 
 // isLocalhostDomain localhost 域判定（本体与任意子域）——字面量判定与
@@ -377,13 +462,19 @@ func ipv6Policy(a netip.Addr, p Policy) string {
 // 字母段）则为域名形态，放行。
 func looksLikeExoticIPv4(h string) bool {
 	segs := strings.Split(h, ".")
+	// 空段先于段数上限判定（guardx#346，对齐 pkg/urlguard pkg#413）：
+	// `127..0.0.1`、`.8.8.8.8`、`127.0.0.1.` 这类含空段的名字既不是合法域名
+	// （DNS 必失败）也不是合法 IP——按词法候选 fail-closed 拒绝，不因段数
+	// 超限/早退漏进「普通域名」放行分支。
+	for _, seg := range segs {
+		if seg == "" {
+			return true
+		}
+	}
 	if len(segs) > 4 {
 		return false
 	}
 	for _, seg := range segs {
-		if seg == "" {
-			return false
-		}
 		allDigits := true
 		for i := range len(seg) {
 			if seg[i] < '0' || seg[i] > '9' {
