@@ -2,6 +2,118 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.7] — 2026-12-28
+
+### 修复(egress)：同步 urlguard 词法硬化（多尾点/空段/全角折叠/zone 残段）
+
+oekit/pkg/urlguard 的 pkg#413/zone 两处词法硬化未同步到 egress 字面量层：
+同一 host 形态两侧结论相反，写面/重定向面/拨号面/解析面全部放行
+（guardx#346）。
+- normalizeHost 改剥全部尾点（TrimRight）：127.0.0.1.. / localhost.. 不再
+  漏过回环与 localhost 域判定
+- 新增 foldHostForGuard / normalizeHostForGuard：与 urlguard 同形的确定性
+  折叠（全角分隔符/数字/拉丁字母/连字符），折叠不掉的非 ASCII fail-closed；
+  折叠后二次剥尾点覆盖 127.0.0.1。 / localhost。 形态
+- 新增 stripHostZone：按 % 截断 zone 残段后判 IP，127.0.0.1%eth0（URL
+  形态 127.0.0.1%25eth0）落回环阻断
+- looksLikeExoticIPv4 空段先于段数上限判定，含空段 fail-closed（127..0.0.1）
+- checkHost 与 CheckHostResolving 共用同一份归一/折叠/截断口径
+- urlguard_equiv_test.go 语料补 9 个形态（6 缺陷形态 + 全角数字 + 内部全角
+  分隔符 + 中文.com），原两条已知差异移入一致区
+- README 对照表与已知差异段落同步
+- 新增 egress/issue346_test.go：9 形态在 CheckHost/CheckHostWith/Check/
+  CheckWith/CheckHostResolving/checkDialAddr/CheckRedirect 全阻断且为
+  *BlockedError；拨号桩端到端正负对照；合法域名/punycode/fqdn 尾点负对照；
+  词法辅助函数逐形态单测
+红绿：旧实现跑新语料 9 条全部 FAIL（egress=false urlguard=true），新实现全绿。
+Closes #346
+
+### 修复(permgate)：alias 定义的命令体作为延迟派发面解包
+
+alias NAME=<body> 的 body 要等别名被使用时才求值，与 trap 同构；此前未登记，
+expand_aliases 后 alias x='rm -rf'; x / 对 deny 规则不可见（guardx#344）。
+- dispatch.go 新增 unwrapAlias / isShellName：解析 alias [-p] NAME=VALUE…，
+  body 脱壳后以分号连接交下一层递归拆段（每个 body 成为独立段）
+- unwrapDispatchOne 对内核 alias 调 unwrapAlias；UnwrapDispatch 覆盖形态文档补记
+- 新增 issue344_test.go：多行/单行/双引号/多别名段面断言与 yolo deny 端到端，
+  alias 查询/列表形态负对照、无害 alias 不误拦
+Closes #344
+
+### 修复(permgate)：命令词位置的不带花括号参数展开纳入展开面守门
+
+deny/ask 侧的命令替换守门只认 $(、反引号、${，X='rm -rf /'; $X 的段 $X
+自身不以规则前缀开头，前缀型 deny 在 yolo 下直通（guardx#343）。
+- dispatch.go 新增 commandWordUnbracedExpansion / unbracedVarWord：剥前导
+  KEY=VAL 赋值后只看首 token 是否为 $X / $1 / $@ / "$X" 形态
+- hasCommandSubstitution 入口先走该判定，deny/ask 与 allow 同一口径；参数
+  位置的 echo $HOME / ls $DIR 不计数
+- 新增 issue343_test.go：$X、$X /、\"$X\" /、FOO=1 $X、${X} 对照、ask 档、
+  参数位置负对照与 allow 放行对照
+Closes #343
+
+### 修复(permgate)：补齐第二批透传前缀档案并修正 setarch/kubectl exec 定位
+
+第二批透传前缀（strace/ltrace/valgrind/perf/pkexec/run0/setpriv/firejail/
+bwrap/nsenter/systemd-run/podman exec/nerdctl exec/ctr tasks exec/crictl
+exec/docker run）此前不在清单，内层命令对 deny 规则不可见；setarch ARCH 与
+kubectl exec 子命令后置 -n 两处档案定位错位（guardx#342）。
+- dispatchPrefixes 新增 16 类前缀档案；prefixProfile 新增 pairs（bwrap
+  --bind 等双值旗）与 archOperands（setarch 可选已知架构名操作数）
+- docker 新增 run 子档案；kubectl exec 补 -n/--namespace 等全局值旗
+- 新增 issue342_test.go：19 条段面断言 + yolo deny 端到端 + 负对照
+Closes #342
+
+### 修复(permgate)：裸 shell 的 here-string/管道脚本体解包，不可核对裸 shell 段入 deny 守门
+
+裸 shell 从 stdin/管道/here-string 读脚本时脚本体不在段面：bash <<< 'rm -rf /'、
+echo 'rm -rf /' | sh 对 deny 规则 rm -rf:* 不可见（guardx#341）。
+- 拆段器保留管道上下文（dispatchPart.pipeIn；||/&& 不算管道，|& 算）
+- here-string <<< 操作数按 bash -c 同类解包；管道前段整体引号包裹文本按脚本
+  体解包并递归拆段
+- 裸 shell（非 -c）与 . / source 段在 deny/ask 侧视同不可核对面（allow 不动）
+- 包头词法边界写明 stdin/管道/文件来源裸 shell 归 tools/bashguard Analyze
+- 新增 issue341_test.go：段面、yolo Deny、ask、负对照与 allow 侧不变
+Closes #341
+
+### 修复(permgate)：规则匹配前对段做匹配用归一（参数脱壳/续行/命令词大小写）
+
+规则匹配此前只归一命令词，参数区引号/反斜杠/续行与命令词大小写未归一：
+rm "-rf" /、rm -"r"f /、rm 续行 -rf /、RM -rf / 对前缀 rm -rf:* 与通配
+*rm -rf* 两种 deny 写法同时失配（guardx#340）。
+- dispatch.go 新增 normalizeMatchSegment / stripLineContinuations：去续行、
+  逐 token shellWordValue 脱壳后单空格重拼、命令词小写
+- permgate.go faceMatch 改走 segmentMatchesRule：段原文与归一文各测一次，
+  任一命中即命中（deny/ask 与 allow 同口径）
+- 新增 issue340_test.go：四类写法前缀+通配双规则 Deny；语义不同命令不误拦
+Closes #340
+
+### 修复(permgate)：env -S 载荷为普通命令时也解包为独立段
+
+splitFlagPayload 取到载荷后要求载荷先通过 unwrapDispatchOne 才返回，普通
+命令载荷（env -S 'rm -rf /'）解不成派发器便退回 skipPrefixArgs，整段不
+解、yolo 下直通（guardx#339，对偶于 #310）。
+- 取到非空载荷直接返回：载荷是派发器时由 unwrapDispatchDepth 下一层继续剥
+- #310 负对照测试改为新契约：普通命令载荷同样成段（只 -S 残缺维持原样）
+- 新增 issue339_test.go：四种 -S/--split-string 写法的段面与 yolo deny 端到端
+Closes #339
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.4
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.3` | `v0.55.4` |
+| `github.com/oekit/pkg` | `v0.93.1` | `v0.93.2` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.34.6] — 2026-12-28
 
 ### 修复(logredact)：指针命名 string 反射下探还型——MaskValue/RedactValue 不再漏掩漏脱敏
