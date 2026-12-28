@@ -22,6 +22,12 @@ import (
 // 目标拖成整条工具调用的超时。
 const dialTimeout = 10 * time.Second
 
+// ErrAlreadyStarted Start 二次调用被拒：Proxy 为单次生命周期，只能 Start 一次。
+var ErrAlreadyStarted = errors.New("egressproxy: 代理已启动，不能重复 Start")
+
+// ErrClosed 代理已关闭（Close 已调用，或 Close 先于 Start 落地）：不能再 Start。
+var ErrClosed = errors.New("egressproxy: 代理已关闭，不能再 Start")
+
 // pinnedAddrsKey 请求上下文里「这条请求的已检地址」（guardx#96）：写面
 // PermitResolving 解析并全量过 IP 围栏后放进请求 ctx，拨号面取出来钉住
 // ——拨号只连已检地址，不再二次解析。
@@ -30,10 +36,19 @@ type pinnedAddrsKey struct{}
 // Proxy 本地出口代理（HTTP 转发 + CONNECT 隧道）。
 //
 // 零值不可用：必须 `New` → `Start`。`Close` 幂等。
+//
+// 生命周期为**单次**：`Start` 只能成功调用一次（二次调用返回
+// ErrAlreadyStarted），`Close` 之后不可再 `Start`（返回 ErrClosed）。
+// `Start` / `Addr` / `Close` 可被多 goroutine 并发调用，内部由 mu 串行化。
 type Proxy struct {
-	policy    Policy
-	ln        net.Listener
-	srv       *http.Server
+	policy Policy
+
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	ln      net.Listener
+	srv     *http.Server
+
 	transport *http.Transport
 	dialer    *net.Dialer
 }
@@ -80,24 +95,43 @@ func New(p Policy) (*Proxy, error) {
 // （形如 `http://127.0.0.1:3128`）。
 //
 // **只监听 127.0.0.1**：它是要塞的墙，不是要对外开放的服务。
+//
+// Proxy 为单次生命周期：已启动过返回 ErrAlreadyStarted，已 Close（或 Close
+// 已先行落地）返回 ErrClosed；两种拒绝都不改动已有监听器、不返回地址。
+// 可与 Close/Addr 并发调用。
 func (p *Proxy) Start() (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return "", ErrClosed
+	}
+	if p.started {
+		return "", ErrAlreadyStarted
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", errors.Wrap(err, "egressproxy: 监听回环地址失败")
 	}
+	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
 	p.ln = ln
-	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
+	p.srv = srv
+	p.started = true
 	// 裸 go func 豁免（仓规「禁裸 go func」的已评审例外）：net/http 对 handler
 	// panic 自带 recover（连打日志带断连），Serve 本体的失败面经返回值进
 	// OnError 侧不可达——这里唯一丢弃的是「监听器已关后的 Serve 返回」，属
 	// 正常停机路径。与 wire 的 goSafe 不同：这不是业务 handler 的 panic 收编
 	// 问题，是 http.Server 的自恢复契约。
-	go func() { _ = p.srv.Serve(ln) }()
+	//
+	// 用局部快照 srv/ln 而非 p.srv：Close 会把字段置 nil，goroutine 若读字段
+	// 就与 Close 形成数据竞争。
+	go func() { _ = srv.Serve(ln) }()
 	return "http://" + ln.Addr().String(), nil
 }
 
-// Addr 返回监听地址（未启动时为空）。
+// Addr 返回监听地址（未启动或已关闭时为空）。可与 Start/Close 并发调用。
 func (p *Proxy) Addr() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.ln == nil {
 		return ""
 	}
@@ -108,11 +142,37 @@ func (p *Proxy) Addr() string {
 // Close(ctx) error 同型）：http.Server.Close 是立即路径，ctx 当前不阻塞
 // 任何步骤——要「等在飞请求收尾」的优雅停机语义走 http.Server.Shutdown
 // （未来如需再引入，届时 ctx 才真正参与限时）。
+//
+// Close 返回时监听器已关闭、Addr 变为空；之后不可再 Start（返回 ErrClosed）。
+// 可与 Start/Addr 并发调用。
 func (p *Proxy) Close(ctx context.Context) error {
-	if p.srv == nil {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
 		return nil
 	}
-	err := p.srv.Close()
+	// 先置 closed 再关：Close 抢在 Start 落地前返回时，后续 Start 必然被
+	// ErrClosed 拒绝，不能凭空再起一个监听器（guardx#356）。
+	p.closed = true
+	srv := p.srv
+	ln := p.ln
+	p.srv = nil
+	p.ln = nil
+	if srv == nil {
+		return nil
+	}
+	err := srv.Close()
+	// Server.Close 只关已向 Server 登记的监听器；Serve goroutine 可能尚未
+	// 跑到登记点。显式关掉 listener，确保 Close 返回时端口已释放
+	// （guardx#355：不能留下不在生命周期管理内的监听器）。已被 Server.Close
+	// 关掉时返回 net.ErrClosed，属正常路径。
+	if ln != nil {
+		if cerr := ln.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+			if err == nil {
+				err = cerr
+			}
+		}
+	}
 	p.transport.CloseIdleConnections()
 	return err
 }

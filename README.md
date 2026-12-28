@@ -47,7 +47,7 @@ github.com/oagentkit/guardx → fence injectband logredact egress egressproxy pe
 | `invoke` | ~300 | 工具调用统一契约 + 不可绕过的调用链（构造即保证）。**框架无关**：不携带 eino / policy 的类型 |
 | `logredact` | ~477 | 凭据脱敏：日志与异常面在落盘/外发前的凭据抹除 |
 | `egress` | ~475 | 出站 URL 守卫（SSRF）：**host** 逐 IP 过策略（回环/RFC1918/链路本地/CGNAT/保留段），**域名直接放行**。⚠️ **不解析 DNS、不校验 scheme** —— 见下方「已知的误用陷阱」 |
-| `egressproxy` | ~700 | **出站强制代理的实现**（HTTP 转发 + CONNECT 隧道）：`Policy`（allow/deny 主机、端口、只读档）+ **默认拒绝**（空 allow 名单 = 全拒），只监听回环、拒绝统一 403 + 原因头。`Egress()` **只声称** `EgressProxy` 档（挡不住绕开代理的原始 socket ⇒ 声称禁网就是让档位表说谎）。与 `egress` 不是同一件事：`egress` 判「这个 URL 能不能出」，本包管「流量实际从哪出去」 |
+| `egressproxy` | ~700 | **出站强制代理的实现**（HTTP 转发 + CONNECT 隧道）：`Policy`（allow/deny 主机、端口、只读档）+ **默认拒绝**（空 allow 名单 = 全拒），只监听回环、拒绝统一 403 + 原因头。`Egress()` **只声称** `EgressProxy` 档（挡不住绕开代理的原始 socket ⇒ 声称禁网就是让档位表说谎）。生命周期单次且并发安全：`Start` 重复调用返回 `ErrAlreadyStarted`、`Close` 后调用返回 `ErrClosed`（不孤儿化监听器、不空转关停）。与 `egress` 不是同一件事：`egress` 判「这个 URL 能不能出」，本包管「流量实际从哪出去」 |
 | `fence` | ~284 | **提示注入卫生（数据侧）**：把不可信内容圈进显式数据区，并中和内容中伪造的围栏标记，防其越出数据区取指令待遇 |
 | `injectband` | ~121 | **提示注入卫生（系统侧）**：给系统带外注入打来源标记，并转义 body 内伪造的同形标签，防身份伪造 |
 | `toolfail` | ~1000 | **工具失败的分类契约**：类别 → 可重试性/退避/需人工/重发安全/面向模型的处置指引。**重发安全与重试价值是两个正交维度**——超时值得重试但服务端可能已执行，原样重发即重复施加副作用 |

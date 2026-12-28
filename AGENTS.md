@@ -140,6 +140,10 @@ github.com/oekit/pkg
   - **默认拒绝**：空 allow 名单 = 全拒（不是全放），拒绝名单优先于放行名单，
     缺省端口只 80/443。放行面的"漏了一项"必须是拦住，不能是放出去。
   - **只监听回环**（`127.0.0.1:0`），且 `transport.Proxy = nil` 防自环。
+  - **生命周期单次 + 状态互斥**：`Proxy` 的 `Start` 只能成功一次（二次调用返回
+    `ErrAlreadyStarted`，绝不静默覆盖/孤儿化首个 server）；`Close` 幂等且封死
+    后续 `Start`（返回 `ErrClosed`）；`Start` / `Addr` / `Close` 并发安全
+    （`-race` 回归测试兜底）。
   - **与 `egress` 不是同一件事**：`egress` 判「这个 URL 能不能出」（SSRF 字面量围栏），
     本包管「流量实际从哪出去」。两者可以叠用，但口径不互相替代。
 - **`wire`** —— 跨进程调用协议（`sandbox/wire`）。硬规则：
