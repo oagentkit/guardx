@@ -762,9 +762,11 @@ func mixedGlobContent(content string) bool {
 // `git status:*` / `find:*` 的车曾原样放行，与「拆不动的形态宁可失配」的
 // 包注释承诺相反）。
 // Deny/Ask 侧的替换体守门方向相反（guardx#181）：段内含命令替换面（含引号外
-// 进程替换 `<(`/`>(`，guardx#285）或目标程序自派发形态（#309）时**视为
-// 命中**——替换体/自派发内层不可字面核对，deny 是最后一道硬闸，yolo/白名单下
-// deny 失配即无确认放行（漏放方向），宁可误拦；ask 同侧（不可解析的段强制问）。
+// 进程替换 `<(`/`>(`，guardx#285）、目标程序自派发形态（#309）或脚本体不在
+// 段面字面可见的裸 shell / . / source（#341：stdin 重定向、管道喂入、脚本
+// 文件）时**视为命中**——替换体/自派发内层/未展开脚本体不可字面核对，deny
+// 是最后一道硬闸，yolo/白名单下 deny 失配即无确认放行（漏放方向），宁可误拦；
+// ask 同侧（不可解析的段强制问）。
 // 混用形态（#183）退化为 glob 前缀匹配（wildcardPrefixMatch）：宽于字面前缀
 // 意图的部分由 OnConfigWarn 告警兜底（见 matchRules）。
 func faceMatch(face subjectFace, content, prefix string, isPrefix, mixedGlob bool, pol Behavior) bool {
@@ -777,7 +779,9 @@ func faceMatch(face subjectFace, content, prefix string, isPrefix, mixedGlob boo
 		return true
 	}
 	for _, seg := range face {
-		if hasCommandSubstitution(seg) || hasSelfDispatch(seg) || segMatch(content, prefix, isPrefix, mixedGlob, seg) {
+		// 不可核对裸 shell 段（guardx#341：脚本体来自 stdin/管道/脚本文件，
+		// 以及 . / source）：deny/ask 侧与命令替换/自派发同向，视同命中。
+		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) || segMatch(content, prefix, isPrefix, mixedGlob, seg) {
 			return true
 		}
 	}

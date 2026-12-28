@@ -70,6 +70,13 @@ const MaxDispatchDepth = 3
 // 体、$'…' 等 AST 形态归 tools/bashguard 的 Analyze 判定面。引号成组的 token
 // 不会被误认派发器头；解不开的形态一律原样保留（与既有「拆不动保持原样」
 // 同款边界）。
+//
+// here-string（`bash <<< 'cmd'`）的脚本体与管道前段整体引号包裹的文本
+// （`echo 'cmd' | sh`）按 `-c` 同类解包为独立段（guardx#341）；脚本体来自
+// stdin 重定向、管道或脚本文件（`bash < f`、`sh f`、`. f`、`source f`、
+// `curl … | bash`）的裸 shell 段在词法层不可判定——deny/ask 侧按不可核对面
+// 处理（见 faceMatch 的 unverifiable 标记），真 AST 形态归 tools/bashguard 的
+// Analyze。
 func UnwrapDispatch(cmd string) []string {
 	return unwrapDispatchDepth(cmd, 0)
 }
@@ -77,35 +84,50 @@ func UnwrapDispatch(cmd string) []string {
 // unwrapDispatchDepth 拆段 + 逐段解包（depth 计解包层数：0=顶层，达到
 // MaxDispatchDepth 后不再下钻）。
 func unwrapDispatchDepth(cmd string, depth int) []string {
-	segs := splitDispatchSegments(cmd)
-	if depth >= MaxDispatchDepth {
-		return segs
-	}
-	out := make([]string, 0, len(segs)+2)
-	for _, seg := range segs {
-		out = append(out, seg)
-		if inner, ok := unwrapDispatchOne(seg, depth); ok {
-			out = append(out, unwrapDispatchDepth(inner, depth+1)...)
+	parts := splitDispatchParts(cmd)
+	out := make([]string, 0, len(parts)+2)
+	prevSeg := ""
+	for _, p := range parts {
+		out = append(out, p.seg)
+		if depth < MaxDispatchDepth {
+			// 管道喂入（guardx#341）：echo '<脚本>' | sh —— 前一段里整体被引号
+			// 包裹的文本按脚本体解包（递归拆段/解包，与 bash -c 同口径）；裸
+			// shell 段本身由 deny/ask 侧的不可核对守门兜住（isUnverifiableBareShell）。
+			if p.pipeIn && isBareShellCall(p.seg) {
+				if script, ok := pipelineQuotedScript(prevSeg); ok {
+					out = append(out, unwrapDispatchDepth(script, depth+1)...)
+				}
+			}
+			if inner, ok := unwrapDispatchOne(p.seg, depth); ok {
+				out = append(out, unwrapDispatchDepth(inner, depth+1)...)
+			}
 		}
+		prevSeg = p.seg
 	}
 	return out
 }
 
-// splitDispatchSegments 复合操作符拆段（词法）：`;` `&`（含 `&&`——POSIX 的
-// 后台控制操作符，不带引号时真实 shell 在此分命令，两个 & 各自触发一次
-// flush、空段由 flush 丢弃）`|`（含 `||`）与换行；单/双引号内不拆（双引号
-// 内反斜杠转义下一字符）；引号外 \x 转义不拆段。段首尾空白剥除、空段丢弃；
-// 无操作符时返回单段。
-func splitDispatchSegments(cmd string) []string {
+// dispatchPart 拆段产物：段文本 + 该段是否由单管道 `|`（含 `|&`）喂入 stdin。
+type dispatchPart struct {
+	seg    string
+	pipeIn bool
+}
+
+// splitDispatchParts 复合操作符拆段（词法）+ 管道上下文：`;` `&` `&&` `||`
+// 与换行分隔命令；单 `|` / `|&` 是管道（下一段的 pipeIn=true）。单/双引号内
+// 不拆（双引号内反斜杠转义下一字符）；引号外 \x 转义不拆段。段首尾空白剥除、
+// 空段丢弃；无操作符时返回单段。
+func splitDispatchParts(cmd string) []dispatchPart {
 	var (
-		segs     []string
-		cur      strings.Builder
-		inSingle bool
-		inDouble bool
+		parts       []dispatchPart
+		cur         strings.Builder
+		inSingle    bool
+		inDouble    bool
+		pendingPipe bool
 	)
 	flush := func() {
 		if t := strings.TrimSpace(cur.String()); t != "" {
-			segs = append(segs, t)
+			parts = append(parts, dispatchPart{seg: t, pipeIn: pendingPipe})
 		}
 		cur.Reset()
 	}
@@ -142,15 +164,33 @@ func splitDispatchSegments(cmd string) []string {
 			case '"':
 				inDouble = true
 				cur.WriteByte(c)
-			case ';', '\n', '|', '&':
+			case ';', '\n':
 				flush()
+				pendingPipe = false
+			case '|', '&':
+				flush()
+				switch {
+				case c == '|' && i+1 < len(cmd) && cmd[i+1] == '|': // ||
+					pendingPipe = false
+					i++
+				case c == '|' && i+1 < len(cmd) && cmd[i+1] == '&': // |&
+					pendingPipe = true
+					i++
+				case c == '&' && i+1 < len(cmd) && cmd[i+1] == '&': // &&
+					pendingPipe = false
+					i++
+				case c == '|':
+					pendingPipe = true
+				default: // 单 &
+					pendingPipe = false
+				}
 			default:
 				cur.WriteByte(c)
 			}
 		}
 	}
 	flush()
-	return segs
+	return parts
 }
 
 // segTok 段内词元的原文区间：含引号定界符——脚本体提取需要原文保真（剥的
@@ -421,8 +461,14 @@ func unwrapDispatchOne(seg string, depth int) (string, bool) {
 		if script, ok := unwrapShellC(seg, toks, i+1); ok {
 			return script, true
 		}
-		// 无含 c 选项簇的 shell 调用不是 -c 派发，落到普通内核面
-		// （前缀链被剥过时仍产出内核段）。
+		// here-string 脚本体（guardx#341）：bash <<< 'cmd' 的 <<< 操作数即
+		// 脚本体，与 bash -c 同类解包为独立段。
+		if script, ok := unwrapShellHereString(seg, toks, i+1); ok {
+			return script, true
+		}
+		// 无含 c 选项簇的 shell 调用（且非 here-string）不是可字面解出的
+		// 派发，落到普通内核面（前缀链被剥过时仍产出内核段）；脚本体来自
+		// stdin / 管道 / 文件——deny/ask 侧的不可核对守门见 faceMatch。
 	}
 	// 内核是普通命令（或未命中 -c 的 shell）：前导赋值/前缀链剥过（i>0），
 	// 或命令名经脱壳/路径/大小写归一与原 token 不同（#318/#321）⇒ 把内核起
@@ -976,6 +1022,154 @@ func unwrapShellC(seg string, toks []segTok, from int) (string, bool) {
 			return "", false // 空脚本体：不并空段
 		}
 		return script, true
+	}
+	return "", false
+}
+
+// unwrapShellHereString 取裸 shell 的 here-string 脚本体（guardx#341）：
+// `bash <<< 'cmd'` 的 `<<<` 操作数即 bash 从 stdin 读到的脚本正文，按 `bash -c`
+// 同类解包。支持 `<<<` 独立 token 与紧贴 `<<<'cmd'` 两种拼写；无 here-string、
+// 空脚本体返回 false。
+func unwrapShellHereString(seg string, toks []segTok, from int) (string, bool) {
+	for i := from; i < len(toks); i++ {
+		raw := seg[toks[i].start:toks[i].end]
+		if !strings.HasPrefix(raw, "<<<") {
+			continue
+		}
+		var payload string
+		if rest := raw[len("<<<"):]; rest != "" {
+			payload = rest
+		} else {
+			if i+1 >= len(toks) {
+				return "", false // <<< 悬空：无脚本体
+			}
+			payload = seg[toks[i+1].start:toks[i+1].end]
+		}
+		script := strings.TrimSpace(shellWordValue(payload))
+		if script == "" {
+			return "", false
+		}
+		return script, true
+	}
+	return "", false
+}
+
+// shellCoreName 定位段内核（剥前导环境赋值与前缀派发链，口径与 unwrapDispatchOne
+// 同源）：返回规范化内核名、内核 token 下标与词元表。定位不到返回 ok=false。
+func shellCoreName(seg string) (name string, idx int, toks []segTok, ok bool) {
+	toks = lexSegTokens(seg)
+	if len(toks) == 0 {
+		return "", 0, nil, false
+	}
+	tokText := func(i int) string { return seg[toks[i].start:toks[i].end] }
+	i := 0
+	for i < len(toks) {
+		t := tokText(i)
+		if strings.HasPrefix(t, "-") || !strings.Contains(t, "=") || !isEnvAssign(t) {
+			break
+		}
+		i++
+	}
+	if i >= len(toks) {
+		return "", 0, nil, false
+	}
+	for {
+		prof, start, ok := resolvePrefixProfile(seg, toks, i)
+		if !ok {
+			break
+		}
+		if prefixHasLookup(seg, toks, start, prof) {
+			return "", 0, nil, false
+		}
+		next, ok := skipPrefixArgs(seg, toks, start, prof)
+		if !ok {
+			return "", 0, nil, false
+		}
+		i = next
+	}
+	return dispatchName(tokText(i)), i, toks, true
+}
+
+// isBareShellCall 报告段是否为「非 -c 的裸 shell 调用」（脚本体来自 stdin /
+// 管道 / 脚本文件；guardx#341）。
+func isBareShellCall(seg string) bool {
+	name, i, toks, ok := shellCoreName(seg)
+	if !ok || !shellDispatchNames[name] {
+		return false
+	}
+	_, hasC := unwrapShellC(seg, toks, i+1)
+	return !hasC
+}
+
+// isUnverifiableBareShell 报告段是否为不可核对面（guardx#341）：非 -c 的裸
+// shell 调用（脚本体来自 stdin / 管道 / 脚本文件，词法层看不到）以及 . / source
+// （执行文件，内容不可见证）。deny/ask 侧视同命中（与命令替换/<( 同向）。
+func isUnverifiableBareShell(seg string) bool {
+	name, i, toks, ok := shellCoreName(seg)
+	if !ok {
+		return false
+	}
+	if name == "." || name == "source" {
+		return true
+	}
+	if !shellDispatchNames[name] {
+		return false
+	}
+	_, hasC := unwrapShellC(seg, toks, i+1)
+	return !hasC
+}
+
+// pipelineQuotedScript 从管道前一段提取脚本文本（guardx#341）：末 token 须整体
+// 被单/双引号包裹（echo 'rm -rf /' | sh），剥引号后即脚本体。非整引号形态
+// （curl … | bash、echo rm -rf / | bash）返回 false，由不可核对守门兜住。
+func pipelineQuotedScript(prevSeg string) (string, bool) {
+	toks := lexSegTokens(prevSeg)
+	if len(toks) < 2 {
+		return "", false
+	}
+	raw := prevSeg[toks[len(toks)-1].start:toks[len(toks)-1].end]
+	script, ok := wholeQuotedWord(raw)
+	if !ok {
+		return "", false
+	}
+	script = strings.TrimSpace(script)
+	if script == "" {
+		return "", false
+	}
+	return script, true
+}
+
+// wholeQuotedWord 报告 tok 是否整体被一对单/双引号包裹，返回剥引号后的文本。
+// 单引号内不得再含 '；双引号内不得含未转义的 "。
+func wholeQuotedWord(tok string) (string, bool) {
+	if len(tok) < 2 {
+		return "", false
+	}
+	switch tok[0] {
+	case '\'':
+		if tok[len(tok)-1] != '\'' {
+			return "", false
+		}
+		inner := tok[1 : len(tok)-1]
+		if strings.ContainsRune(inner, '\'') {
+			return "", false
+		}
+		return inner, true
+	case '"':
+		if tok[len(tok)-1] != '"' {
+			return "", false
+		}
+		inner := tok[1 : len(tok)-1]
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				i++
+				continue
+			}
+			if inner[i] == '"' {
+				return "", false
+			}
+		}
+		return shellWordValue(tok), true
 	}
 	return "", false
 }
