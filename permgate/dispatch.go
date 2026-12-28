@@ -1400,6 +1400,45 @@ func stripLineContinuations(tok string) string {
 	return b.String()
 }
 
+// commandWordUnbracedExpansion 报告段**命令词位置**（剥前导 KEY=VAL 赋值后的
+// 首 token）是否是不带花括号的参数展开（`$X`、`$1`、`$@` 或 `"$X"` 形态，
+// guardx#343）。参数位置的展开（`echo $HOME`、`ls $DIR`）不在此列；
+// `$'...` / `$"...` 是 ANSI-C / 翻译引号不是参数展开，排除。
+func commandWordUnbracedExpansion(seg string) bool {
+	toks := lexSegTokens(seg)
+	if len(toks) == 0 {
+		return false
+	}
+	i := 0
+	for i < len(toks) {
+		t := seg[toks[i].start:toks[i].end]
+		if strings.HasPrefix(t, "-") || !strings.Contains(t, "=") || !isEnvAssign(t) {
+			break
+		}
+		i++
+	}
+	if i >= len(toks) {
+		return false
+	}
+	return unbracedVarWord(seg[toks[i].start:toks[i].end])
+}
+
+// unbracedVarWord 报告单个命令词 token 是否为不带花括号的参数展开形态。
+func unbracedVarWord(tok string) bool {
+	tok = strings.TrimPrefix(strings.TrimSpace(tok), "\"")
+	if len(tok) < 2 || tok[0] != '$' {
+		return false
+	}
+	c := tok[1]
+	switch {
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_', c >= '0' && c <= '9':
+		return true
+	case c == '@' || c == '*' || c == '?' || c == '#' || c == '!' || c == '-':
+		return true
+	}
+	return false
+}
+
 // normalizeCommandWord 已脱壳命令词的归一：小写 + 取 basename。
 func normalizeCommandWord(word string) string {
 	if k := strings.LastIndexByte(word, '/'); k >= 0 {
