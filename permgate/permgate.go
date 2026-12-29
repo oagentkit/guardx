@@ -38,6 +38,9 @@
 // prefix+空白开头——空白含换行，换行同属命令分隔）/ `*` 通配（跨行透明）。
 // 三形态不可混用（guardx#183）：`:*` 前缀里又写 `*` 的写法判定期退化为整串
 // 通配并经 OnConfigWarn 告警，规则不得静默死字。
+// deny/ask 侧另做短旗写法归一（#362）：参数区短旗大小写/簇内顺序/分离短旗
+// 折成同一短旗簇（-Rf / -fR / -fr / -f -r 等价）；allow 侧只做 #340 的段归一，
+// 旗标保持字面严格（allow 规则按字面匹配旗标，-r ≠ -R）。
 // 匹配对象从工具输入提取（字段名按 Service.SubjectKeys 清单，缺省
 // command/url/file_path/path/pattern/patch_text，或字符串输入本身）；类型化
 // 输入（map[string]string、struct 及其字段/json tag）同样参与提取（#65/#72：
@@ -142,6 +145,7 @@ type Rule struct {
 	// "*/etc/passwd:*"）的混用写法此前是静默死字（字面前缀与通配两个分支都
 	// 不命中）——现判定期退化为 glob 前缀匹配并经 OnConfigWarn 告警，但正确
 	// 写法是单一形态：前缀意图写作 "prefix:*"，通配意图写作 "*prefix*"。
+	// deny/ask 档的 Content 匹配前会归一短旗写法（#362）；allow 档按字面匹配（-r 与 -R 不等价）。
 	// ⚠ 路径规则用 wildcard 形态（"/repo/data/*"）而非前缀形态——前缀边界是
 	// 空白/制表符，对路径子树形同虚设；路径 subject 匹配前会 filepath.Clean
 	//（`..` 穿越不命中），符号链接围栏归执行器——单源见 sandbox.FSFence
@@ -200,9 +204,9 @@ type Service struct {
 	// 叠加：配置后 ZCode 特例不再自动生效，需要就写进自己的实现里。
 	ToolEquivalence func(a, b string) bool
 	// OnConfigWarn 配置疑点告警回调（#86 fail-loud）：本包无日志依赖，宿主
-	// 经它接自己的日志/计数面。当前唯一告警点——deny 内容规则在「输入是
-	// map/struct 形态但提取不出清单内任何 subject 字段」的调用上无法评估：
-	// 该规则对此调用形同虚设，而后续档位可能放行。默认 no-op（零值可用）。
+	// 经它接自己的日志/计数面。告警点：deny 内容规则在「输入是 map/struct 形态
+	// 但提取不出清单内任何 subject 字段」的调用上无法评估（该规则对此调用形同
+	// 虚设，而后续档位可能放行）；混用 `:*` 与 `*` 的规则（#183）。默认 no-op（零值可用）。
 	// 回调在 Check 路径上同步触发且可能并发，必须轻量并自行保证并发安全；
 	// 告警频度（同一规则反复触发）由宿主去重。allow/ask 失配落 ask 兜底
 	// 本就保守，不告警。
@@ -722,18 +726,37 @@ func splitCommand(cmd string) []string {
 // 名单即整体失配——操作符后的命令不得搭车放行）；Deny/Ask 只要**任一段**命中
 // （复合命令混进一段危险命令即拦/即问）。任一面命中即规则命中（多面语义
 // v0.10.38 不变）。
+// ruleView 一条规则在一次匹配中的形态：原文视图 +（deny/ask 侧）字符折叠
+// 与短旗归一后的规范视图（guardx#362/#364）。allow 侧只保留原文视图——
+// 精确放行宁可窄，allow 规则按字面匹配旗标。
+type ruleView struct {
+	content   string
+	prefix    string
+	isPrefix  bool
+	mixedGlob bool
+}
+
+func newRuleView(content string) ruleView {
+	prefix := strings.TrimSuffix(content, ":*")
+	return ruleView{content: content, prefix: prefix, isPrefix: prefix != content, mixedGlob: mixedGlobContent(content)}
+}
+
 func matchRuleContent(content string, faces []subjectFace, pol Behavior) bool {
 	if content == "" {
 		return true
 	}
-	prefix := strings.TrimSuffix(content, ":*")
-	isPrefix := prefix != content
-	mixedGlob := mixedGlobContent(content)
+	views := []ruleView{newRuleView(content)}
+	if pol != Allow {
+		canonical := canonicalizeRuleContent(content)
+		if canonical != content {
+			views = append(views, newRuleView(canonical))
+		}
+	}
 	for _, face := range faces {
 		if len(face) == 0 {
 			continue
 		}
-		if faceMatch(face, content, prefix, isPrefix, mixedGlob, pol) {
+		if faceMatch(face, views, pol) {
 			return true
 		}
 	}
@@ -769,10 +792,10 @@ func mixedGlobContent(content string) bool {
 // ask 同侧（不可解析的段强制问）。
 // 混用形态（#183）退化为 glob 前缀匹配（wildcardPrefixMatch）：宽于字面前缀
 // 意图的部分由 OnConfigWarn 告警兜底（见 matchRules）。
-func faceMatch(face subjectFace, content, prefix string, isPrefix, mixedGlob bool, pol Behavior) bool {
+func faceMatch(face subjectFace, views []ruleView, pol Behavior) bool {
 	if pol == Allow {
 		for _, seg := range face {
-			if hasCommandSubstitution(seg) || hasRedirect(seg) || hasSelfDispatch(seg) || !segmentMatchesRule(content, prefix, isPrefix, mixedGlob, seg) {
+			if hasCommandSubstitution(seg) || hasRedirect(seg) || hasSelfDispatch(seg) || !matchSegmentCandidates(views, segmentCandidates(seg, pol)) {
 				return false
 			}
 		}
@@ -781,26 +804,50 @@ func faceMatch(face subjectFace, content, prefix string, isPrefix, mixedGlob boo
 	for _, seg := range face {
 		// 不可核对裸 shell 段（guardx#341：脚本体来自 stdin/管道/脚本文件，
 		// 以及 . / source）：deny/ask 侧与命令替换/自派发同向，视同命中。
-		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) || segmentMatchesRule(content, prefix, isPrefix, mixedGlob, seg) {
+		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) || matchSegmentCandidates(views, segmentCandidates(seg, pol)) {
 			return true
 		}
 	}
 	return false
 }
 
-// segmentMatchesRule 单段按规则匹配：原文与其「匹配用归一」文本各测一次，
-// 任一命中即命中（guardx#340）。
-//
-// 规则匹配此前只对段原文做前缀/通配核对；参数区的引号/反斜杠/续行与命令词
-// 大小写没有归一（#321 只归了一命令词），导致 bash 视为同一命令的写法
-// （rm "-rf" /、rm -"r"f /、rm 续行 -rf /、RM -rf /）对前缀与通配两种 deny
-// 写法同时失配。归一文与本段语义等价，双向（deny/ask 与 allow）同一判定。
-func segmentMatchesRule(content, prefix string, isPrefix, mixedGlob bool, seg string) bool {
-	if segMatch(content, prefix, isPrefix, mixedGlob, seg) {
-		return true
-	}
+// segmentCandidates 单段参与规则核对的候选文本：原文、匹配用归一文本
+// （#340：去续行/脱壳/命令词小写），deny/ask 侧再加短旗归一文本（#362：
+// 参数区短旗小写+排序+分离短旗合并）。任一候选命中即命中——deny/ask 侧多拦
+// 是安全方向；allow 侧只取原文与 #340 归一（旗标保持字面，ls -r ≠ ls -R）。
+func segmentCandidates(seg string, pol Behavior) []string {
+	cands := []string{seg}
 	norm := normalizeMatchSegment(seg)
-	return norm != seg && segMatch(content, prefix, isPrefix, mixedGlob, norm)
+	if norm != seg {
+		cands = append(cands, norm)
+	}
+	if pol != Allow {
+		canon := canonicalizeMatchSegment(seg)
+		dup := false
+		for _, c := range cands {
+			if c == canon {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			cands = append(cands, canon)
+		}
+	}
+	return cands
+}
+
+// matchSegmentCandidates 单段候选文本与规则视图（原文 / 规范）逐个核对：
+// 任一组合命中即命中。
+func matchSegmentCandidates(views []ruleView, cands []string) bool {
+	for _, v := range views {
+		for _, sub := range cands {
+			if segMatch(v.content, v.prefix, v.isPrefix, v.mixedGlob, sub) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // segMatch 单段匹配：`p:*` 前缀（空白边界；前缀含 `*` 的混用形态退化见

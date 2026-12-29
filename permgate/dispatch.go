@@ -1382,9 +1382,19 @@ func dispatchName(tok string) string {
 //
 // 本函数只服务匹配（不改段面输出）；无可归一时返回原文。
 func normalizeMatchSegment(seg string) string {
+	words := normalizeMatchWords(seg)
+	if len(words) == 0 {
+		return seg
+	}
+	return strings.Join(words, " ")
+}
+
+// normalizeMatchWords 是 normalizeMatchSegment 的词元形态（flag 归一需要
+// 保留 token 边界，不能在拼回的字符串上再切）。
+func normalizeMatchWords(seg string) []string {
 	toks := lexSegTokens(seg)
 	if len(toks) == 0 {
-		return seg
+		return nil
 	}
 	words := make([]string, 0, len(toks))
 	for _, t := range toks {
@@ -1395,10 +1405,139 @@ func normalizeMatchSegment(seg string) string {
 		words = append(words, w)
 	}
 	if len(words) == 0 {
-		return seg
+		return nil
 	}
 	words[0] = strings.ToLower(words[0])
-	return strings.Join(words, " ")
+	return words
+}
+
+// canonicalizeMatchSegment 段文本的旗标归一（guardx#362，仅 deny/ask 侧使用）：
+// 把参数区的短旗写法折成同一形态——组合短旗逐字母小写后按字母序排序、
+// 相邻的分离短旗（`-f -r`）并成同一簇，因此 `-Rf` / `-fR` / `-fr` / `-rf` /
+// `-f -r` 全部折成 `-fr`。长旗（`--recursive`）与带值/带标点旗标不在此列
+// （本包没有按命令词维护长旗→短旗等价表的口径，不臆造映射）。
+//
+// 只服务 deny/ask 匹配（多拦是安全方向）：allow 侧保持字面严格匹配，
+// `ls -r`（逆序）与 `ls -R`（递归）不因本函数而等价。
+func canonicalizeMatchSegment(seg string) string {
+	words := normalizeMatchWords(seg)
+	if len(words) == 0 {
+		return seg
+	}
+	out := make([]string, 0, len(words))
+	out = append(out, words[0])
+	for i := 1; i < len(words); {
+		if !isShortFlagCluster(words[i]) {
+			out = append(out, words[i])
+			i++
+			continue
+		}
+		var letters []byte
+		for i < len(words) && isShortFlagCluster(words[i]) {
+			letters = append(letters, shortFlagLetters(words[i])...)
+			i++
+		}
+		out = append(out, "-"+sortedFlagLetters(letters))
+	}
+	return strings.Join(out, " ")
+}
+
+// canonicalizeRuleContent 规则 Content 的旗标归一（guardx#362，仅 deny/ask 侧）：
+// 与 canonicalizeMatchSegment 同口径处理规则侧——保留 `:*` 形态后缀与 `*`
+// 通配符，只折叠短旗簇（含被 `*` 包住的旗标 token，如 `-rf*` → `-fr*`）。
+func canonicalizeRuleContent(content string) string {
+	suffix := ""
+	body := content
+	if strings.HasSuffix(body, ":*") {
+		suffix = ":*"
+		body = strings.TrimSuffix(body, ":*")
+	}
+	fields := strings.Split(body, " ")
+	for i, f := range fields {
+		fields[i] = canonicalizeRuleToken(f)
+	}
+	out := make([]string, 0, len(fields))
+	for i := 0; i < len(fields); {
+		if !isShortFlagCluster(fields[i]) {
+			out = append(out, fields[i])
+			i++
+			continue
+		}
+		var letters []byte
+		for i < len(fields) && isShortFlagCluster(fields[i]) {
+			letters = append(letters, shortFlagLetters(fields[i])...)
+			i++
+		}
+		out = append(out, "-"+sortedFlagLetters(letters))
+	}
+	return strings.Join(out, " ") + suffix
+}
+
+// canonicalizeRuleToken 折叠单个规则 token：纯短旗簇直接归一；含 `*` 的 token
+// 按 `*` 分段后对各段分别归一（保留星号位置：`-rf*` → `-fr*`）。
+func canonicalizeRuleToken(tok string) string {
+	if !strings.Contains(tok, "*") {
+		if isShortFlagCluster(tok) {
+			return "-" + sortedFlagLetters(shortFlagLetters(tok))
+		}
+		return tok
+	}
+	parts := strings.Split(tok, "*")
+	for i, p := range parts {
+		if isShortFlagCluster(p) {
+			parts[i] = "-" + sortedFlagLetters(shortFlagLetters(p))
+		}
+	}
+	return strings.Join(parts, "*")
+}
+
+// isShortFlagCluster 报告 token 是否为纯短旗簇：单个 `-` 头 + 至少一个 ASCII
+// 字母（`-r` `-Rf` `-fr`）；`--long`、`-`、`-9`、`-o=file` 均不算。
+func isShortFlagCluster(tok string) bool {
+	if len(tok) < 2 || tok[0] != '-' || tok[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(tok); i++ {
+		c := tok[i]
+		lower := c >= 'a' && c <= 'z'
+		upper := c >= 'A' && c <= 'Z'
+		if !lower && !upper {
+			return false
+		}
+	}
+	return true
+}
+
+// shortFlagLetters 短旗簇的小写字母序列（`-Rf` → r,f）。
+func shortFlagLetters(tok string) []byte {
+	out := make([]byte, 0, len(tok)-1)
+	for i := 1; i < len(tok); i++ {
+		c := tok[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// sortedFlagLetters 把短旗字母按字母序排列（`-rf` 与 `-fr` 归一为 `fr`）。
+func sortedFlagLetters(letters []byte) string {
+	var count [26]int
+	total := 0
+	for _, c := range letters {
+		if c >= 'a' && c <= 'z' {
+			count[c-'a']++
+			total++
+		}
+	}
+	b := make([]byte, 0, total)
+	for i, n := range count {
+		for ; n > 0; n-- {
+			b = append(b, byte('a'+i))
+		}
+	}
+	return string(b)
 }
 
 // stripLineContinuations 剥掉词元里的 `\<换行>` 续行（guardx#340）：单引号内
