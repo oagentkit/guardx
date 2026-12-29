@@ -4,4 +4,4 @@ go 1.26.0
 
 require github.com/oekit/pkg v0.94.0
 
-require github.com/oekit/concurrency v0.55.5
+require github.com/oekit/concurrency v0.55.6
