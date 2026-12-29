@@ -227,16 +227,25 @@ func lexSegTokens(s string) []segTok {
 					i++ // 收引号
 				}
 			case '"':
-				i++
-				for i < len(s) {
-					if s[i] == '\\' && i+1 < len(s) {
-						i += 2
-						continue
-					}
-					if s[i] == '"' {
+				i = scanDoubleQuoted(s, i+1)
+			case '$':
+				// ANSI-C 引号 $'…'（内部 \' 不结束引号）与翻译引号 $"…"（同双引号）：
+				// 引号成组，词法层不得把引号内的空白/操作符当界外（guardx#371）。
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i += 2
+					for i < len(s) && s[i] != '\'' {
+						if s[i] == '\\' && i+1 < len(s) {
+							i += 2
+							continue
+						}
 						i++
-						break
 					}
+					if i < len(s) {
+						i++
+					}
+				} else if i+1 < len(s) && s[i+1] == '"' {
+					i = scanDoubleQuoted(s, i+2)
+				} else {
 					i++
 				}
 			default:
@@ -1109,9 +1118,34 @@ func joinPayload(value, seg string, toks []segTok, from int) string {
 // shellWordValue 把一个词元按外层 shell 语义还原成 argv 里的实际字符串：
 // 单引号内字面、双引号内反斜杠仅转义 \" \\ \$ \` 与续行、引号外反斜杠
 // 转义下一字符；引号本身剥掉（内层引号作为字符保留，交给下一层词法）。
+// ANSI-C 引号 $'…' 解码 \xHH/\uHHHH/\UHHHHHHHH/\NNN 等转义，翻译引号 $"…"
+// 按双引号同口径脱壳（guardx#371：bash quote removal 语义，词中/词尾拼接
+// 片段与相邻裸文本拼成一个 argv 词，`r$'m'` ≡ `rm`）。
 func shellWordValue(tok string) string {
 	var b strings.Builder
 	for i := 0; i < len(tok); {
+		if tok[i] == '$' && i+1 < len(tok) {
+			switch tok[i+1] {
+			case '\'':
+				i += 2
+				start := i
+				for i < len(tok) && tok[i] != '\'' {
+					if tok[i] == '\\' && i+1 < len(tok) {
+						i += 2
+						continue
+					}
+					i++
+				}
+				b.WriteString(decodeAnsiC(tok[start:i]))
+				if i < len(tok) {
+					i++
+				}
+				continue
+			case '"':
+				i = writeDoubleQuoted(&b, tok, i+2)
+				continue
+			}
+		}
 		switch tok[i] {
 		case '\'':
 			i++
@@ -1123,26 +1157,7 @@ func shellWordValue(tok string) string {
 				i++
 			}
 		case '"':
-			i++
-			for i < len(tok) && tok[i] != '"' {
-				if tok[i] == '\\' && i+1 < len(tok) {
-					next := tok[i+1]
-					switch next {
-					case '"', '\\', '$', '`':
-						b.WriteByte(next)
-						i += 2
-						continue
-					case '\n':
-						i += 2
-						continue
-					}
-				}
-				b.WriteByte(tok[i])
-				i++
-			}
-			if i < len(tok) {
-				i++
-			}
+			i = writeDoubleQuoted(&b, tok, i+1)
 		case '\\':
 			if i+1 < len(tok) {
 				b.WriteByte(tok[i+1])
@@ -1156,6 +1171,159 @@ func shellWordValue(tok string) string {
 		}
 	}
 	return b.String()
+}
+
+// scanDoubleQuoted 双引号扫描：从 i（开引号之后）扫到关引号之后；
+// 反斜杠转义下一字符（\" 不提前收尾）。未闭合时返回 len(s)。
+func scanDoubleQuoted(s string, i int) int {
+	for i < len(s) {
+		if s[i] == '\\' && i+1 < len(s) {
+			i += 2
+			continue
+		}
+		if s[i] == '"' {
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+// writeDoubleQuoted 把双引号体（i 指向开引号之后）写入 b：反斜杠仅转义
+// \" \\ \$ \` 与续行，其余原样；返回关引号之后的下标。
+func writeDoubleQuoted(b *strings.Builder, tok string, i int) int {
+	for i < len(tok) && tok[i] != '"' {
+		if tok[i] == '\\' && i+1 < len(tok) {
+			next := tok[i+1]
+			switch next {
+			case '"', '\\', '$', '`':
+				b.WriteByte(next)
+				i += 2
+				continue
+			case '\n':
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(tok[i])
+		i++
+	}
+	if i < len(tok) {
+		i++
+	}
+	return i
+}
+
+// decodeAnsiC 解码 bash $'…' 体内的 ANSI-C 转义：\a \b \e \E \f \n \r \t \v
+// \\ \' \" \?、八进制 \NNN（1–3 位）、十六进制 \xHH（1–2 位）、\uHHHH（1–4 位）、
+// \UHHHHHHHH（1–8 位）、\cX 控制字符；未知转义保留反斜杠 + 原字符（bash 语义）。
+func decodeAnsiC(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		c := s[i+1]
+		i += 2
+		switch c {
+		case 'a':
+			b.WriteByte(0x07)
+		case 'b':
+			b.WriteByte('\b')
+		case 'e', 'E':
+			b.WriteByte(0x1B)
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case '\\', '\'', '"', '?':
+			b.WriteByte(c)
+		case 'x':
+			if v, n := scanDigits(s[i:], 16, 2); n > 0 {
+				b.WriteByte(byte(v))
+				i += n
+			} else {
+				b.WriteString("\\x")
+			}
+		case 'u':
+			if v, n := scanDigits(s[i:], 16, 4); n > 0 {
+				writeCodePoint(&b, v)
+				i += n
+			} else {
+				b.WriteString("\\u")
+			}
+		case 'U':
+			if v, n := scanDigits(s[i:], 16, 8); n > 0 {
+				writeCodePoint(&b, v)
+				i += n
+			} else {
+				b.WriteString("\\U")
+			}
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			v := int(c - '0')
+			n := 1
+			for n < 3 && i < len(s) && s[i] >= '0' && s[i] <= '7' {
+				v = v*8 + int(s[i]-'0')
+				i++
+				n++
+			}
+			b.WriteByte(byte(v))
+		case 'c':
+			if i < len(s) {
+				ch := s[i]
+				i++
+				if ch >= 'a' && ch <= 'z' {
+					ch -= 'a' - 'A'
+				}
+				b.WriteByte(ch & 0x1F)
+			}
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// scanDigits 从 s 开头读取至多 max 位 base 进制数字，返回值与读到的位数。
+func scanDigits(s string, base, max int) (int, int) {
+	v, n := 0, 0
+	for n < max && n < len(s) {
+		var d int
+		switch {
+		case s[n] >= '0' && s[n] <= '9':
+			d = int(s[n] - '0')
+		case s[n] >= 'a' && s[n] <= 'f':
+			d = int(s[n]-'a') + 10
+		case s[n] >= 'A' && s[n] <= 'F':
+			d = int(s[n]-'A') + 10
+		default:
+			return v, n
+		}
+		if d >= base {
+			return v, n
+		}
+		v = v*base + d
+		n++
+	}
+	return v, n
+}
+
+// writeCodePoint 写入 \u/\U 解码出的码点；越界码点保留原值不可表示时不写入
+// （该词自然对不上规则）。
+func writeCodePoint(b *strings.Builder, v int) {
+	if v >= 0 && v <= 0x10FFFF {
+		b.WriteRune(rune(v))
+	}
 }
 
 // unwrapShellC shell 派发器的脚本体定位：from 起
