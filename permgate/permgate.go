@@ -930,8 +930,25 @@ func faceMatch(face subjectFace, views []ruleView, pol Behavior) bool {
 	for _, seg := range face {
 		// 不可核对裸 shell 段（guardx#341：脚本体来自 stdin/管道/脚本文件，
 		// 以及 . / source）：deny/ask 侧与命令替换/自派发同向，视同命中。
-		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) || matchSegmentCandidates(views, segmentCandidates(seg, pol)) {
+		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) {
 			return true
+		}
+		if matchSegmentCandidates(views, segmentCandidates(seg, pol)) {
+			return true
+		}
+		// 花括号展开（guardx#369）：枚举有界展开产物逐个核对，任一命中即命中；
+		// 无法安全展开时不可核对，按 fail-closed 视同命中（allow 侧不走此路径）。
+		variants, braceOK := braceSegmentVariants(seg)
+		if !braceOK {
+			return true
+		}
+		for _, v := range variants {
+			if v == seg {
+				continue
+			}
+			if matchSegmentCandidates(views, segmentCandidates(v, pol)) {
+				return true
+			}
 		}
 	}
 	return false
