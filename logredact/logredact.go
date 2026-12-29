@@ -160,11 +160,24 @@ const bareValue = `((?:(?:Bearer|Basic|Negotiate|Digest)\s+)?[^\s&'"]+)`
 // URL query 的 & 后段）——over-mask 是安全方向的错。
 const bareValueLine = `((?:(?:Bearer|Basic|Negotiate|Digest)\s+)?[^\s&'"][^\r\n]*)`
 
+// kvSepSpace 文本面 kv 分隔段的空白类（guardx#363）：RE2 的 \s 只覆盖 ASCII
+// [\t\n\f\r ]，不含 NBSP/全角空格等 Unicode 空白——\p{Z} 补全体 Unicode
+// 分隔符（NBSP U+00A0、U+3000、U+202F、U+205F、U+1680…）。
+const kvSepSpace = `(?:\s|\p{Z})`
+
+// kvSepChar 文本面 kv 分隔符：ASCII =/: 及其全角兼容形态 U+FF1D/：U+FF1A
+// （CJK IME 中文标点态下「英文键 + 全角冒号」是日志里的高频真实形态，#363）。
+const kvSepChar = `[=:\x{FF1A}\x{FF1D}]`
+
 // kvSeparator 键与值之间的分隔段（含键自身的闭引号）：捕获保留，替换时原样
 // 回填——「"key": "v"」打码后仍是「"key": "****"」，JSON 行的结构不再被
 // 打码动作本身破坏（oagentkit/guardx#44：此前 Repl 把分隔段吞成 `=`，冒号
-// 变等号、引号丢失，日志采集侧的 JSON 解析器整行降级）。
-const kvSeparator = `(["']?\s*[=:]\s*)`
+// 变等号、引号丢失，日志采集侧的 JSON 解析器整行降级）；Unicode 空白/全角
+// 标点形态（#363）同样原样回填。
+const kvSeparator = `(["']?` + kvSepSpace + `*` + kvSepChar + kvSepSpace + `*)`
+
+// kvSeparatorBare 无闭引号形态的 kv 分隔段（authorization 头裸值规则用）。
+const kvSeparatorBare = `(` + kvSepSpace + `*` + kvSepChar + kvSepSpace + `*)`
 
 var builtinRules = []Rule{
 	{
@@ -428,7 +441,7 @@ var builtinRules = []Rule{
 		// `:` 分隔的采集器，字段整条降级（#44 在裸面的同款失效形态）。
 		// 与 key-value 系列同款：捕获分隔段原样回填，只换凭据体。
 		Name: "authorization-header",
-		Re:   regexp.MustCompile(`(?i)(authorization|www-authenticate)(\s*[:=]\s*)[^\r\n]*`),
+		Re:   regexp.MustCompile(`(?i)(authorization|www-authenticate)` + kvSeparatorBare + `[^\r\n]*`),
 		Repl: "$1$2****",
 	},
 }
