@@ -2,6 +2,33 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.11] — 2026-12-30
+
+### 修复(permgate)：解释器内联代码自派发并入 deny/ask fail-closed
+
+python -c / perl -e[-E] / ruby -e / node -e/-p/--eval / php -r / lua -e
+与 awk 程序内 system()/命令管线（|）的载荷不在 shell 段面，deny 规则
+无法核对；按 #309/#341 既有口径视为不可核对→视同命中（宁可误拦）。
+前缀链（sudo/env 赋值/绝对路径）与版本后缀归一；allow 侧维持现状。
+Refs #370
+
+### 修复(permgate)：deny/ask 侧花括号展开有界枚举，展开产物命中即命中
+
+bash 花括号展开（{a,b}、{a,}、{a..b}、前缀/后缀与嵌套）在词展开阶段
+把一个词变多个词，rm {-rf,/tmp/x} 与 {rm,} -rf /tmp/x 展开后 argv 与
+rm -rf /tmp/x 逐字相同。deny/ask 侧按 fail-closed 口径：可安全展开的简单
+形态枚举产物逐个核对（备选/产物/嵌套深度均有上限），超界或不可安全展开
+时视为不可核对→视同命中；allow 侧不展开，维持字面核对。
+Refs #369
+
+### 修复(permgate)：ANSI-C/翻译引号按 bash quote removal 归一，deny 硬禁不再失配
+
+shellWordValue 补 $'…'（ANSI-C，解码 \xHH/\uHHHH/\UHHHHHHHH/\NNN 等转义）
+与 $"…"（翻译引号，双引号同口径）脱壳；词中/词尾拼接片段（r$'m'、rm$''、
+"r"$'m'）归一后与普通 rm 逐字等价。词首 $'rm' 的派生段显式解为 rm …，
+不再依赖 #343 守门对 $rm 的误报；$'\rm'（CR+m）不再被误拦。
+Refs #371
+
 ## [v0.34.10] — 2026-12-29
 
 ### 修复(logredact)：文本面 kv 分隔段支持 Unicode 空白与全角冒号/等号
