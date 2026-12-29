@@ -2,6 +2,65 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.10] — 2026-12-29
+
+### 修复(logredact)：文本面 kv 分隔段支持 Unicode 空白与全角冒号/等号
+
+kvSeparator 此前只认 ASCII =/: 与 ASCII \s（RE2 的 \s 不含 NBSP/全角空格），
+password：hunter2、password＝hunter2、password\u00a0=\u00a0hunter2 等
+全角标点/NBSP 分隔的凭证键值对整值原文落盘。
+现抽出 kvSepSpace（\s|\p{Z}）与 kvSepChar（[=:U+FF1A U+FF1D]）：
+- kvSeparator 扩展为 ["']? + Unicode空白* + [=:：＝] + Unicode空白*，
+  覆盖 credential-kv / key-value 全族规则，命中后原分隔段由捕获组原样回填；
+- authorization-header 裸值规则的分隔段同步改用 kvSeparatorBare；
+- bareValue / bareValueLine 无需改动（分隔段已吃掉值前导空白）。
+新增表驱动回归：旧实现全角冒号/等号/NBSP 形态逐字节泄漏（FAIL），新实现
+掩为 **** 且幂等（PASS）；非凭据键/普通文本/key=value 无 secret 负对照不变。
+Refs #363
+
+### 修复(permgate)：规则 Content 不可见/兼容字符折叠并装配期告警，deny 不再静默死字
+
+deny/ask 侧规则 Content 匹配前先 foldRuleContent：Cf 格式类（U+200B–U+200F、
+U+00AD、U+FEFF、U+202A–U+202E、U+2060–U+206F 等）删去，非 ASCII Unicode
+空白（NBSP/U+3000/U+202F…）折成 ASCII 空格，Halfwidth/Fullwidth Forms 块
+全角 ASCII 形态映射回半角（全角冒号/等号/连字符等）。此前按字节字面核对，
+规则里混入一个 NBSP/零宽空格即与明文 rm -rf / 恒失配且零告警。
+配置装配期（snapshot/Update）对 Rule.Content 做字符形态检查，含不可见/兼容
+字符时经 OnConfigWarn 告警 fail-loud（含规则档位、原文与 U+XXXX 码点），
+不再静默死字。不做通用 NFKC（本仓零第三方依赖，stdlib 无归一化表）。
+表驱动回归：NBSP/U+3000/ZWSP/SHY/BOM/RLO/ZWJ 规则旧实现 allow 且 warns=0
+（FAIL），新实现 Deny 且 warns>0（PASS）；干净规则不告警。
+Refs #364
+
+### 修复(permgate)：deny/ask 规则匹配归一短旗写法，等价 rm 变体不再绕过
+
+deny/ask 侧在匹配前增加短旗归一（canonicalizeMatchSegment /
+canonicalizeRuleContent）：参数区组合短旗逐字母小写后排序、相邻分离短旗
+（-f -r）并成同一簇，故 -Rf / -fR / -fr / -rf / -f -r / -R -f 全部折成
+-fr，对 rm -rf:*、rm -rf*、*rm -rf* 与精确规则均与 rm -rf / 同判。
+规则侧保留 :* 前缀后缀与 * 通配位置（-rf* → -fr*）。
+allow 侧维持严格字面（allow 规则按字面匹配旗标，ls -r ≠ ls -R）；
+长旗（--recursive/--force）无既有短旗等价口径，不臆造映射。
+新增表驱动回归：旧实现 rm -Rf / 等全部 yolo 直通（FAIL），新实现全部
+Deny（PASS）；allow ls -r:* 对 ls -R 仍不放行。
+Refs #362
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.6
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.5` | `v0.55.6` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.34.9] — 2026-12-28
 
 ### 修复(logredact)：补齐国产云 AK 前缀、飞书 webhook 路径 token 与扩展点夹具（#345）
