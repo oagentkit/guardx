@@ -26,7 +26,10 @@
 
 package permgate
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // MaxDispatchDepth 派发器递归解包深度上限：防 `eval eval eval …`
 // 病态嵌套的递归失控。**3 层**沿用既有上限（远超真实命令形态）。
@@ -227,16 +230,25 @@ func lexSegTokens(s string) []segTok {
 					i++ // 收引号
 				}
 			case '"':
-				i++
-				for i < len(s) {
-					if s[i] == '\\' && i+1 < len(s) {
-						i += 2
-						continue
-					}
-					if s[i] == '"' {
+				i = scanDoubleQuoted(s, i+1)
+			case '$':
+				// ANSI-C 引号 $'…'（内部 \' 不结束引号）与翻译引号 $"…"（同双引号）：
+				// 引号成组，词法层不得把引号内的空白/操作符当界外（guardx#371）。
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i += 2
+					for i < len(s) && s[i] != '\'' {
+						if s[i] == '\\' && i+1 < len(s) {
+							i += 2
+							continue
+						}
 						i++
-						break
 					}
+					if i < len(s) {
+						i++
+					}
+				} else if i+1 < len(s) && s[i+1] == '"' {
+					i = scanDoubleQuoted(s, i+2)
+				} else {
 					i++
 				}
 			default:
@@ -1109,9 +1121,34 @@ func joinPayload(value, seg string, toks []segTok, from int) string {
 // shellWordValue 把一个词元按外层 shell 语义还原成 argv 里的实际字符串：
 // 单引号内字面、双引号内反斜杠仅转义 \" \\ \$ \` 与续行、引号外反斜杠
 // 转义下一字符；引号本身剥掉（内层引号作为字符保留，交给下一层词法）。
+// ANSI-C 引号 $'…' 解码 \xHH/\uHHHH/\UHHHHHHHH/\NNN 等转义，翻译引号 $"…"
+// 按双引号同口径脱壳（guardx#371：bash quote removal 语义，词中/词尾拼接
+// 片段与相邻裸文本拼成一个 argv 词，`r$'m'` ≡ `rm`）。
 func shellWordValue(tok string) string {
 	var b strings.Builder
 	for i := 0; i < len(tok); {
+		if tok[i] == '$' && i+1 < len(tok) {
+			switch tok[i+1] {
+			case '\'':
+				i += 2
+				start := i
+				for i < len(tok) && tok[i] != '\'' {
+					if tok[i] == '\\' && i+1 < len(tok) {
+						i += 2
+						continue
+					}
+					i++
+				}
+				b.WriteString(decodeAnsiC(tok[start:i]))
+				if i < len(tok) {
+					i++
+				}
+				continue
+			case '"':
+				i = writeDoubleQuoted(&b, tok, i+2)
+				continue
+			}
+		}
 		switch tok[i] {
 		case '\'':
 			i++
@@ -1123,26 +1160,7 @@ func shellWordValue(tok string) string {
 				i++
 			}
 		case '"':
-			i++
-			for i < len(tok) && tok[i] != '"' {
-				if tok[i] == '\\' && i+1 < len(tok) {
-					next := tok[i+1]
-					switch next {
-					case '"', '\\', '$', '`':
-						b.WriteByte(next)
-						i += 2
-						continue
-					case '\n':
-						i += 2
-						continue
-					}
-				}
-				b.WriteByte(tok[i])
-				i++
-			}
-			if i < len(tok) {
-				i++
-			}
+			i = writeDoubleQuoted(&b, tok, i+1)
 		case '\\':
 			if i+1 < len(tok) {
 				b.WriteByte(tok[i+1])
@@ -1156,6 +1174,159 @@ func shellWordValue(tok string) string {
 		}
 	}
 	return b.String()
+}
+
+// scanDoubleQuoted 双引号扫描：从 i（开引号之后）扫到关引号之后；
+// 反斜杠转义下一字符（\" 不提前收尾）。未闭合时返回 len(s)。
+func scanDoubleQuoted(s string, i int) int {
+	for i < len(s) {
+		if s[i] == '\\' && i+1 < len(s) {
+			i += 2
+			continue
+		}
+		if s[i] == '"' {
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+// writeDoubleQuoted 把双引号体（i 指向开引号之后）写入 b：反斜杠仅转义
+// \" \\ \$ \` 与续行，其余原样；返回关引号之后的下标。
+func writeDoubleQuoted(b *strings.Builder, tok string, i int) int {
+	for i < len(tok) && tok[i] != '"' {
+		if tok[i] == '\\' && i+1 < len(tok) {
+			next := tok[i+1]
+			switch next {
+			case '"', '\\', '$', '`':
+				b.WriteByte(next)
+				i += 2
+				continue
+			case '\n':
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(tok[i])
+		i++
+	}
+	if i < len(tok) {
+		i++
+	}
+	return i
+}
+
+// decodeAnsiC 解码 bash $'…' 体内的 ANSI-C 转义：\a \b \e \E \f \n \r \t \v
+// \\ \' \" \?、八进制 \NNN（1–3 位）、十六进制 \xHH（1–2 位）、\uHHHH（1–4 位）、
+// \UHHHHHHHH（1–8 位）、\cX 控制字符；未知转义保留反斜杠 + 原字符（bash 语义）。
+func decodeAnsiC(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		c := s[i+1]
+		i += 2
+		switch c {
+		case 'a':
+			b.WriteByte(0x07)
+		case 'b':
+			b.WriteByte('\b')
+		case 'e', 'E':
+			b.WriteByte(0x1B)
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case '\\', '\'', '"', '?':
+			b.WriteByte(c)
+		case 'x':
+			if v, n := scanDigits(s[i:], 16, 2); n > 0 {
+				b.WriteByte(byte(v))
+				i += n
+			} else {
+				b.WriteString("\\x")
+			}
+		case 'u':
+			if v, n := scanDigits(s[i:], 16, 4); n > 0 {
+				writeCodePoint(&b, v)
+				i += n
+			} else {
+				b.WriteString("\\u")
+			}
+		case 'U':
+			if v, n := scanDigits(s[i:], 16, 8); n > 0 {
+				writeCodePoint(&b, v)
+				i += n
+			} else {
+				b.WriteString("\\U")
+			}
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			v := int(c - '0')
+			n := 1
+			for n < 3 && i < len(s) && s[i] >= '0' && s[i] <= '7' {
+				v = v*8 + int(s[i]-'0')
+				i++
+				n++
+			}
+			b.WriteByte(byte(v))
+		case 'c':
+			if i < len(s) {
+				ch := s[i]
+				i++
+				if ch >= 'a' && ch <= 'z' {
+					ch -= 'a' - 'A'
+				}
+				b.WriteByte(ch & 0x1F)
+			}
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// scanDigits 从 s 开头读取至多 max 位 base 进制数字，返回值与读到的位数。
+func scanDigits(s string, base, max int) (int, int) {
+	v, n := 0, 0
+	for n < max && n < len(s) {
+		var d int
+		switch {
+		case s[n] >= '0' && s[n] <= '9':
+			d = int(s[n] - '0')
+		case s[n] >= 'a' && s[n] <= 'f':
+			d = int(s[n]-'a') + 10
+		case s[n] >= 'A' && s[n] <= 'F':
+			d = int(s[n]-'A') + 10
+		default:
+			return v, n
+		}
+		if d >= base {
+			return v, n
+		}
+		v = v*base + d
+		n++
+	}
+	return v, n
+}
+
+// writeCodePoint 写入 \u/\U 解码出的码点；越界码点保留原值不可表示时不写入
+// （该词自然对不上规则）。
+func writeCodePoint(b *strings.Builder, v int) {
+	if v >= 0 && v <= 0x10FFFF {
+		b.WriteRune(rune(v))
+	}
 }
 
 // unwrapShellC shell 派发器的脚本体定位：from 起
@@ -1538,6 +1709,362 @@ func sortedFlagLetters(letters []byte) string {
 		}
 	}
 	return string(b)
+}
+
+// 花括号展开（guardx#369）：bash 在词展开阶段把 `{a,b}` / `{a,}` / `{a..b}`
+// 从一个词变成多个词（`rm {-rf,/tmp/x}` 与 `{rm,} -rf /tmp/x` 展开后 argv
+// 与 `rm -rf /tmp/x` 逐字相同），规则匹配只对原文与归一文核对必然失明。
+// deny/ask 侧按包内既有 fail-closed 口径处理：
+//   - 简单形态（引号外、有界备选/序列、嵌套递归受控）枚举展开产物，规则对
+//     每个产物各核对一次，任一命中即命中；
+//   - 无法安全展开（备选数/产物数超上限、嵌套过深）⇒ 视为「不可核对」⇒
+//     deny/ask 视为命中（与 #309/#341 同向）；
+//   - allow 侧不调用本展开（维持字面核对，`git {status,log}` 不搭 `git status:*`）。
+const (
+	maxBraceAlternatives = 16
+	maxBraceExpansions   = 64
+	maxBraceDepth        = 8
+)
+
+// braceSegmentVariants 枚举一段文本的 bash 花括号展开产物（按空白切 token，
+// 逐 token 展开后取有界笛卡尔积；空备选词按 bash 语义丢弃）。ok=false 表示
+// 段内含可展开花括号但超出有界展开上限/深度 ⇒ 不可核对，调用方按命中处理。
+func braceSegmentVariants(seg string) (variants []string, ok bool) {
+	toks := lexSegTokens(seg)
+	if len(toks) == 0 {
+		return []string{seg}, true
+	}
+	products := []string{""}
+	for _, t := range toks {
+		words, wok := expandBraceWord(seg[t.start:t.end], 0)
+		if !wok {
+			return nil, false
+		}
+		next := make([]string, 0, len(products)*len(words))
+		for _, p := range products {
+			for _, w := range words {
+				if w == "" {
+					continue // 空备选展开为空词，bash 丢弃
+				}
+				var v string
+				if p == "" {
+					v = w
+				} else {
+					v = p + " " + w
+				}
+				next = append(next, v)
+				if len(next) > maxBraceExpansions {
+					return nil, false
+				}
+			}
+		}
+		if len(next) > 0 {
+			products = next
+		}
+	}
+	if len(products) == 0 {
+		return []string{seg}, true
+	}
+	return products, true
+}
+
+// expandBraceWord 对单个词做花括号展开（递归处理前缀/后缀与嵌套花括号）。
+// 无花括号表达式返回原词；ok=false 表示展开规模/深度超上限。
+func expandBraceWord(tok string, depth int) ([]string, bool) {
+	if depth > maxBraceDepth {
+		return nil, false
+	}
+	open, closeIdx, found := findBraceExpr(tok)
+	if !found {
+		return []string{tok}, true
+	}
+	alts, expandable, aok := braceAlternatives(tok[open+1 : closeIdx])
+	if !expandable {
+		return []string{tok}, true
+	}
+	if !aok {
+		return nil, false
+	}
+	prefix, suffix := tok[:open], tok[closeIdx+1:]
+	var out []string
+	for _, alt := range alts {
+		sub, sok := expandBraceWord(prefix+alt+suffix, depth+1)
+		if !sok {
+			return nil, false
+		}
+		out = append(out, sub...)
+		if len(out) > maxBraceExpansions {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// findBraceExpr 在词元内定位首个引号外、可展开的花括号表达式 [open, close]。
+// 引号（'…' / "…" / $'…' / $"…"）与转义内不展开；`${…}` 参数展开跳过；
+// 不合法的 `{foo}`（无顶层逗号/序列）不算表达式，继续往后扫（允许嵌套内层）。
+func findBraceExpr(tok string) (int, int, bool) {
+	for i := 0; i < len(tok); {
+		switch tok[i] {
+		case '\\':
+			i += 2
+		case '\'':
+			i++
+			for i < len(tok) && tok[i] != '\'' {
+				i++
+			}
+			if i < len(tok) {
+				i++
+			}
+		case '"':
+			i = scanDoubleQuoted(tok, i+1)
+		case '$':
+			switch {
+			case i+1 < len(tok) && tok[i+1] == '\'':
+				i += 2
+				for i < len(tok) && tok[i] != '\'' {
+					if tok[i] == '\\' && i+1 < len(tok) {
+						i += 2
+						continue
+					}
+					i++
+				}
+				if i < len(tok) {
+					i++
+				}
+			case i+1 < len(tok) && tok[i+1] == '"':
+				i = scanDoubleQuoted(tok, i+2)
+			case i+1 < len(tok) && tok[i+1] == '{':
+				i = skipParameterExpansion(tok, i+2)
+			default:
+				i++
+			}
+		case '{':
+			closeIdx, ok := matchBraceClose(tok, i)
+			if ok && braceContentExpandable(tok[i+1:closeIdx]) {
+				return i, closeIdx, true
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return 0, 0, false
+}
+
+// skipParameterExpansion 跳过 `${…}` 参数展开体（i 指向 `{` 之后），返回配对
+// `}` 之后的下标（未闭合返回 len）。
+func skipParameterExpansion(tok string, i int) int {
+	depth := 1
+	for i < len(tok) && depth > 0 {
+		switch tok[i] {
+		case '\\':
+			i += 2
+		case '{':
+			depth++
+			i++
+		case '}':
+			depth--
+			i++
+		default:
+			i++
+		}
+	}
+	return i
+}
+
+// matchBraceClose 从 open（指向 `{`）找配对的引号外 `}`，返回其下标。
+func matchBraceClose(tok string, open int) (int, bool) {
+	depth := 0
+	for i := open; i < len(tok); i++ {
+		switch tok[i] {
+		case '\\':
+			i++
+		case '\'':
+			i++
+			for i < len(tok) && tok[i] != '\'' {
+				i++
+			}
+		case '"':
+			i = scanDoubleQuoted(tok, i+1) - 1
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// braceContentExpandable 报告花括号体是否为可展开形态：顶层逗号列表或 `..`
+// 序列（`{foo}` / `{}` 等字面形态不算）。
+func braceContentExpandable(content string) bool {
+	if len(splitBraceTopLevel(content, ',')) > 1 {
+		return true
+	}
+	_, isSeq := parseBraceSeq(content)
+	return isSeq
+}
+
+// braceAlternatives 计算花括号体的备选词列表。expandable=false 表示非展开
+// 形态；ok=false 表示备选数超上限（不可核对）。
+func braceAlternatives(content string) (alts []string, expandable, ok bool) {
+	parts := splitBraceTopLevel(content, ',')
+	if len(parts) > 1 {
+		if len(parts) > maxBraceAlternatives {
+			return nil, true, false
+		}
+		return parts, true, true
+	}
+	seq, isSeq := parseBraceSeq(content)
+	if !isSeq {
+		return nil, false, true
+	}
+	vals, sok := braceSeqValues(seq)
+	if !sok {
+		return nil, true, false
+	}
+	return vals, true, true
+}
+
+// braceSeq 序列端点与步长（见 parseBraceSeq）。
+type braceSeq struct {
+	a, b, step int
+	isChar     bool
+}
+
+// braceSeq 序列形态 `{x..y}` / `{x..y..step}`：isChar 时 a/b 为 ASCII 字母码点，
+// 否则为整数端点。
+func parseBraceSeq(content string) (braceSeq, bool) {
+	segs := strings.Split(content, "..")
+	if len(segs) != 2 && len(segs) != 3 {
+		return braceSeq{}, false
+	}
+	step := 1
+	if len(segs) == 3 {
+		v, err := strconv.Atoi(segs[2])
+		if err != nil || v == 0 {
+			return braceSeq{}, false
+		}
+		step = v
+	}
+	a, aErr := strconv.Atoi(segs[0])
+	b, bErr := strconv.Atoi(segs[1])
+	if aErr == nil && bErr == nil {
+		return braceSeq{a: a, b: b, step: step}, true
+	}
+	if isSeqLetter(segs[0]) && isSeqLetter(segs[1]) {
+		return braceSeq{a: int(segs[0][0]), b: int(segs[1][0]), step: step, isChar: true}, true
+	}
+	return braceSeq{}, false
+}
+
+// isSeqLetter 报告 s 是否为单个 ASCII 字母（`{a..z}` 序列端点）。
+func isSeqLetter(s string) bool {
+	if len(s) != 1 {
+		return false
+	}
+	c := s[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// braceSeqValues 生成序列值（含端点，按 step 方向）；规模超上限返回 false。
+func braceSeqValues(seq braceSeq) ([]string, bool) {
+	delta := seq.b - seq.a
+	step := absInt(seq.step)
+	if delta < 0 {
+		step = -step
+	}
+	count := 1
+	if delta != 0 {
+		count = absInt(delta)/absInt(step) + 1
+	}
+	if count > maxBraceAlternatives {
+		return nil, false
+	}
+	out := make([]string, 0, count)
+	for v, n := seq.a, 0; n < count; n, v = n+1, v+step {
+		if seq.isChar {
+			out = append(out, string(rune(v)))
+		} else {
+			out = append(out, strconv.Itoa(v))
+		}
+	}
+	return out, true
+}
+
+// absInt 整数绝对值（braceSeqValues 规模计算用）。
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// splitBraceTopLevel 按顶层分隔符切分花括号体：嵌套 `{…}` 与引号（'…' / "…" /
+// $'…' / $"…"）内的分隔符不切。
+func splitBraceTopLevel(s string, sep byte) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\\':
+			i += 2
+		case '\'':
+			i++
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+		case '"':
+			i = scanDoubleQuoted(s, i+1)
+		case '$':
+			if i+1 < len(s) && s[i+1] == '\'' {
+				i += 2
+				for i < len(s) && s[i] != '\'' {
+					if s[i] == '\\' && i+1 < len(s) {
+						i += 2
+						continue
+					}
+					i++
+				}
+				if i < len(s) {
+					i++
+				}
+			} else if i+1 < len(s) && s[i+1] == '"' {
+				i = scanDoubleQuoted(s, i+2)
+			} else {
+				i++
+			}
+		case '{':
+			depth++
+			i++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case sep:
+			if sep != 0 && depth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	if sep == 0 {
+		return nil
+	}
+	parts = append(parts, s[start:])
+	return parts
 }
 
 // stripLineContinuations 剥掉词元里的 `\<换行>` 续行（guardx#340）：单引号内

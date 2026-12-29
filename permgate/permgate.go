@@ -930,8 +930,25 @@ func faceMatch(face subjectFace, views []ruleView, pol Behavior) bool {
 	for _, seg := range face {
 		// 不可核对裸 shell 段（guardx#341：脚本体来自 stdin/管道/脚本文件，
 		// 以及 . / source）：deny/ask 侧与命令替换/自派发同向，视同命中。
-		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) || matchSegmentCandidates(views, segmentCandidates(seg, pol)) {
+		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) || isInterpreterSelfDispatch(seg) {
 			return true
+		}
+		if matchSegmentCandidates(views, segmentCandidates(seg, pol)) {
+			return true
+		}
+		// 花括号展开（guardx#369）：枚举有界展开产物逐个核对，任一命中即命中；
+		// 无法安全展开时不可核对，按 fail-closed 视同命中（allow 侧不走此路径）。
+		variants, braceOK := braceSegmentVariants(seg)
+		if !braceOK {
+			return true
+		}
+		for _, v := range variants {
+			if v == seg {
+				continue
+			}
+			if matchSegmentCandidates(views, segmentCandidates(v, pol)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1134,6 +1151,163 @@ func hasSelfDispatch(seg string) bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// isInterpreterSelfDispatch 报告段是否为「解释器内联代码自派发」形态
+// （guardx#370）：python -c / perl -e / ruby -e / node -e / php -r / lua -e
+// 之类把代码当参数传给解释器的调用，以及 awk 程序文本里的 system() 或
+// 命令管线（`|`）。载荷不是 shell 词法，拆段/规则匹配看不见内层命令
+// （python3 -c 'os.system("rm -rf /")' 的 rm 不在任何 shell 段面里），
+// deny/ask 侧按 #309/#341 同口径 fail-closed：视为「载荷不可 shell 核对」
+// ⇒ 视同命中（宁可误拦）。allow 侧不调用本函数（允许解释器即接受其载荷，
+// 维持现状）。
+func isInterpreterSelfDispatch(seg string) bool {
+	name, idx, toks, ok := shellCoreName(seg)
+	if !ok {
+		return false
+	}
+	fam := interpreterFamily(name)
+	if fam == "" {
+		return false
+	}
+	args := toks[idx+1:]
+	if fam == "awk" {
+		return awkProgramSelfDispatch(seg, args)
+	}
+	for _, t := range args {
+		w := shellWordValue(strings.TrimSpace(seg[t.start:t.end]))
+		if w == "" {
+			continue
+		}
+		if w == "--" {
+			break
+		}
+		if strings.HasPrefix(w, "--") {
+			flag := strings.ToLower(w)
+			if fam == "node" && (flag == "--eval" || strings.HasPrefix(flag, "--eval=") ||
+				flag == "--print" || strings.HasPrefix(flag, "--print=")) {
+				return true
+			}
+			continue
+		}
+		if !strings.HasPrefix(w, "-") || len(w) < 2 {
+			break // 首个非旗操作数（脚本文件/表达式参数）之后不再有内联代码旗标
+		}
+		if shortFlagHasInterpreterPayload(fam, w[1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+// interpreterFamily 解释器内核名归一（dispatchName 已取 basename + 小写；
+// python3.11 / lua5.4 这类版本后缀归到同族）。未知内核返回 ""。
+func interpreterFamily(name string) string {
+	switch {
+	case name == "python" || name == "python2" || name == "python3" ||
+		strings.HasPrefix(name, "python2.") || strings.HasPrefix(name, "python3."):
+		return "python"
+	case name == "perl":
+		return "perl"
+	case name == "ruby":
+		return "ruby"
+	case name == "node" || name == "nodejs":
+		return "node"
+	case name == "php":
+		return "php"
+	case name == "lua" || name == "luajit" || strings.HasPrefix(name, "lua5") || strings.HasPrefix(name, "lua-"):
+		return "lua"
+	case name == "awk" || name == "gawk" || name == "mawk" || name == "nawk":
+		return "awk"
+	}
+	return ""
+}
+
+// shortFlagHasInterpreterPayload 报告短旗簇（`-` 后的 body）是否含该解释器
+// 族的「代码即参数」旗标：python -c、perl/ruby/lua -e（perl 另有 -E）、
+// node -e/-p、php -r。支持簇写法（`-uc`、`-ne`）与紧贴值（`-c…`）。
+func shortFlagHasInterpreterPayload(fam, body string) bool {
+	if body == "" {
+		return false
+	}
+	isAlpha := func(s string) bool {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			if !isLetter {
+				return false
+			}
+		}
+		return true
+	}
+	letter := func(ch byte) bool {
+		if strings.HasPrefix(body, string(ch)) {
+			return true
+		}
+		return isAlpha(body) && strings.IndexByte(body, ch) >= 0
+	}
+	switch fam {
+	case "python":
+		return letter('c')
+	case "perl":
+		return letter('e') || letter('E')
+	case "ruby", "lua":
+		return letter('e')
+	case "node":
+		return letter('e') || letter('p')
+	case "php":
+		return letter('r')
+	}
+	return false
+}
+
+// awkProgramSelfDispatch 报告 awk 调用是否为自派发形态：程序文本（首个非旗
+// 操作数，`-F/-v/-f` 及其值跳过）含 system( 调用或命令管线 `|`。`-f` 脚本
+// 文件形态不在此列。
+func awkProgramSelfDispatch(seg string, args []segTok) bool {
+	for i := 0; i < len(args); i++ {
+		w := shellWordValue(strings.TrimSpace(seg[args[i].start:args[i].end]))
+		if w == "--" {
+			continue
+		}
+		if strings.HasPrefix(w, "-") && len(w) > 1 {
+			switch w[1] {
+			case 'f':
+				return false // 程序来自脚本文件：无内联程序可核对（不在此守门面）
+			case 'F', 'v':
+				if len(w) == 2 && i+1 < len(args) {
+					i++ // 值在下一 token
+				}
+			}
+			continue
+		}
+		return awkProgramSpawns(w)
+	}
+	return false
+}
+
+// awkProgramSpawns 报告 awk 程序文本是否含 system() 或命令管线 `|`（`||`
+// 逻辑或保守地一并视同命中，deny/ask 侧宁可误拦）。
+func awkProgramSpawns(prog string) bool {
+	if strings.Contains(prog, "|") {
+		return true
+	}
+	const kw = "system"
+	for i := 0; i < len(prog); {
+		k := strings.Index(prog[i:], kw)
+		if k < 0 {
+			return false
+		}
+		j := i + k + len(kw)
+		for j < len(prog) && (prog[j] == ' ' || prog[j] == '\t') {
+			j++
+		}
+		if j < len(prog) && prog[j] == '(' {
+			return true
+		}
+		i = i + k + len(kw)
 	}
 	return false
 }
