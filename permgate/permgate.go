@@ -38,9 +38,10 @@
 // prefix+空白开头——空白含换行，换行同属命令分隔）/ `*` 通配（跨行透明）。
 // 三形态不可混用（guardx#183）：`:*` 前缀里又写 `*` 的写法判定期退化为整串
 // 通配并经 OnConfigWarn 告警，规则不得静默死字。
-// deny/ask 侧另做短旗写法归一（#362）：参数区短旗大小写/簇内顺序/分离短旗
-// 折成同一短旗簇（-Rf / -fR / -fr / -f -r 等价）；allow 侧只做 #340 的段归一，
-// 旗标保持字面严格（allow 规则按字面匹配旗标，-r ≠ -R）。
+// deny/ask 侧另做两层匹配前归一（#340/#362/#364）：段面引号/续行/命令词大小写、
+// 参数区短旗写法（-Rf / -fR / -fr / -f -r 折成同一短旗簇）与规则 Content 的
+// 不可见/兼容字符（NBSP/零宽空格/全角标点等折成 ASCII）；allow 侧只做 #340
+// 的段归一，旗标与规则内容保持字面严格（allow 规则按字面匹配旗标，-r ≠ -R）。
 // 匹配对象从工具输入提取（字段名按 Service.SubjectKeys 清单，缺省
 // command/url/file_path/path/pattern/patch_text，或字符串输入本身）；类型化
 // 输入（map[string]string、struct 及其字段/json tag）同样参与提取（#65/#72：
@@ -145,7 +146,8 @@ type Rule struct {
 	// "*/etc/passwd:*"）的混用写法此前是静默死字（字面前缀与通配两个分支都
 	// 不命中）——现判定期退化为 glob 前缀匹配并经 OnConfigWarn 告警，但正确
 	// 写法是单一形态：前缀意图写作 "prefix:*"，通配意图写作 "*prefix*"。
-	// deny/ask 档的 Content 匹配前会归一短旗写法（#362）；allow 档按字面匹配（-r 与 -R 不等价）。
+	// deny/ask 档的 Content 匹配前会折叠不可见/兼容字符并归一短旗写法（#362/#364）；
+	// allow 档按字面匹配（-r 与 -R 不等价）。
 	// ⚠ 路径规则用 wildcard 形态（"/repo/data/*"）而非前缀形态——前缀边界是
 	// 空白/制表符，对路径子树形同虚设；路径 subject 匹配前会 filepath.Clean
 	//（`..` 穿越不命中），符号链接围栏归执行器——单源见 sandbox.FSFence
@@ -206,7 +208,8 @@ type Service struct {
 	// OnConfigWarn 配置疑点告警回调（#86 fail-loud）：本包无日志依赖，宿主
 	// 经它接自己的日志/计数面。告警点：deny 内容规则在「输入是 map/struct 形态
 	// 但提取不出清单内任何 subject 字段」的调用上无法评估（该规则对此调用形同
-	// 虚设，而后续档位可能放行）；混用 `:*` 与 `*` 的规则（#183）。默认 no-op（零值可用）。
+	// 虚设，而后续档位可能放行）；混用 `:*` 与 `*` 的规则（#183）；规则 Content
+	// 携带不可见/兼容字符（#364，Check 与 Update 装配点均告警）。默认 no-op（零值可用）。
 	// 回调在 Check 路径上同步触发且可能并发，必须轻量并自行保证并发安全；
 	// 告警频度（同一规则反复触发）由宿主去重。allow/ask 失配落 ask 兜底
 	// 本就保守，不告警。
@@ -233,7 +236,9 @@ type config struct {
 
 // snapshot 锁内拷贝配置（map 引用 + 三个 slice 头，浅拷贝即可——Update 语义
 // 要求换新值而非原地改）。#86 的三个可配置面在这里一并解析零值。
-func (s *Service) snapshot() config {
+// 同时收集规则内容的字符形态疑点（#364）：调用方在解锁后经 OnConfigWarn 发出
+// （回调不在锁内触发，避免宿主回调重入本包方法死锁）。
+func (s *Service) snapshot() (config, []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	keys := s.SubjectKeys
@@ -244,7 +249,7 @@ func (s *Service) snapshot() config {
 	if equiv == nil {
 		equiv = DefaultToolEquivalence
 	}
-	return config{
+	cfg := config{
 		allowed:     s.AllowedTools,
 		disallowed:  s.DisallowedTools,
 		project:     s.ProjectRules,
@@ -253,21 +258,41 @@ func (s *Service) snapshot() config {
 		equiv:       equiv,
 		warn:        s.OnConfigWarn,
 	}
+	return cfg, ruleContentWarns(s.ProjectRules)
 }
 
 // Update 运行期配置热更新（#66）：fn 在锁内拿到 Service 本体，对配置字段
 // **整体赋新值**；与并发 Check 安全交错（Check 持锁内快照）。约束见类型注释。
+// 规则内容字符形态疑点（#364）在解锁后经 OnConfigWarn 告警，装配即 fail-loud。
 func (s *Service) Update(fn func(*Service)) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	fn(s)
+	var warn func(string)
+	var warns []string
+	func() {
+		defer s.mu.Unlock()
+		fn(s)
+		warn = s.OnConfigWarn
+		warns = ruleContentWarns(s.ProjectRules)
+	}()
+	emitConfigWarns(warn, warns)
+}
+
+// emitConfigWarns 把装配期规则疑点转交宿主告警回调（nil = no-op）。
+func emitConfigWarns(warn func(string), msgs []string) {
+	if warn == nil {
+		return
+	}
+	for _, msg := range msgs {
+		warn(msg)
+	}
 }
 
 // Check 判定一次工具调用。input 为工具入参（string、map[string]any、
 // map[string]string 或 struct 等类型化形态——内容字段按 subjectKeys 名单提取）。
 // 分段优先级见包注释——顺序是踩坑固化的，别调换。
 func (s *Service) Check(ctx context.Context, tool string, input any, mode Mode, cap Capability) Decision {
-	cfg := s.snapshot()
+	cfg, cfgWarns := s.snapshot()
+	emitConfigWarns(cfg.warn, cfgWarns)
 	switch {
 	case cap.RequiresUserInteraction:
 		return s.checkUserInteraction(cfg, tool, input)
@@ -747,7 +772,7 @@ func matchRuleContent(content string, faces []subjectFace, pol Behavior) bool {
 	}
 	views := []ruleView{newRuleView(content)}
 	if pol != Allow {
-		canonical := canonicalizeRuleContent(content)
+		canonical := canonicalizeRuleContent(foldRuleContent(content))
 		if canonical != content {
 			views = append(views, newRuleView(canonical))
 		}
@@ -767,6 +792,107 @@ func matchRuleContent(content string, faces []subjectFace, pol Behavior) bool {
 // 混用写法（guardx#183）：字面前缀比对按含 `*` 的字面文本核对（sub 永不以
 // 这类文本开头）、通配分支又被 isPrefix 跳过——两个分支都不命中，规则静默
 // 死字且零告警（#86 自述 deny 规则最坏的失效形态）。
+// foldRuleContent 规则 Content 的不可见/兼容字符折叠（guardx#364）：deny/ask 侧
+// 规则文本可能由 LLM 会话复制粘贴而来，空格被渲染成 NBSP/U+3000、词边界混入
+// 零宽字符/软连字符/BOM/双向控制符，或把 ASCII 标点写成全角兼容形态——按字节
+// 字面核对会恒失配（规则静默死字）。本函数把这类字符折回可见 ASCII 等价物：
+//   - Cf 格式类（U+200B–U+200F、U+00AD、U+FEFF、U+202A–U+202E、U+2060–U+206F 等）删去；
+//   - 非 ASCII Unicode 空白（NBSP、U+3000、U+202F…）折成 ASCII 空格；
+//   - Halfwidth/Fullwidth Forms 块的全角 ASCII 形态映射回半角（U+FF01–U+FF5E → 减 0xFEE0）。
+//
+// 只做这些可证明等价的兼容折叠，不做通用 NFKC（本仓零第三方依赖，stdlib 无
+// 归一化表）；无法折叠的兼容字符仍由 ruleContentWarns 告警暴露。
+func foldRuleContent(content string) string {
+	var b strings.Builder
+	b.Grow(len(content))
+	changed := false
+	for _, r := range content {
+		switch {
+		case r > 0x7F && unicode.IsSpace(r):
+			b.WriteByte(' ')
+			changed = true
+		case r >= 0xFF01 && r <= 0xFF5E:
+			b.WriteRune(r - 0xFEE0)
+			changed = true
+		case r > 0x7F && (unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Cc, r)):
+			changed = true
+		default:
+			b.WriteRune(r)
+		}
+	}
+	if !changed {
+		return content
+	}
+	return b.String()
+}
+
+// isSuspectRuleRune 报告 rune 是否属于规则 Content 的「不可见/兼容字符」告警面
+// （guardx#364）：Unicode 空白类（不含 ASCII 空白）、Cf 格式类（零宽/软连字符/
+// BOM/双向控制）、Cc 控制类、Halfwidth/Fullwidth Forms 兼容块、变体选择符。
+// CJK 等正常可见字符不在此列（规则文本可合法包含非 ASCII 路径/词）。
+func isSuspectRuleRune(r rune) bool {
+	if r <= 0x7F {
+		return false
+	}
+	switch {
+	case unicode.Is(unicode.Cf, r), unicode.Is(unicode.Cc, r):
+		return true
+	case unicode.IsSpace(r):
+		return true
+	case r >= 0xFF00 && r <= 0xFFEF:
+		return true
+	case r >= 0xFE00 && r <= 0xFE0F:
+		return true
+	}
+	return false
+}
+
+// suspectRuleRunes 返回规则 Content 中按首现顺序去重的不可见/兼容字符。
+func suspectRuleRunes(content string) []rune {
+	var out []rune
+	seen := make(map[rune]bool)
+	for _, r := range content {
+		if !isSuspectRuleRune(r) || seen[r] {
+			continue
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	return out
+}
+
+// ruleContentWarns 配置装配期的规则内容字符形态检查（guardx#364）：规则 Content
+// 携带不可见/兼容字符时，按字节字面的前缀/通配核对会与明文命令恒失配——规则
+// 还在配置里、审计显示「未命中 deny」，是 deny 硬闸最坏的失效形态。判定期已按
+// foldRuleContent 折叠（不再死字），装配期仍经 OnConfigWarn 告警 fail-loud，
+// 让作者把规则改成可见 ASCII。频度由宿主去重（与 matchRules 的告警同口径）。
+func ruleContentWarns(rs Ruleset) []string {
+	var out []string
+	add := func(label string, rules []Rule) {
+		for _, r := range rules {
+			if r.Content == "" {
+				continue
+			}
+			sus := suspectRuleRunes(r.Content)
+			if len(sus) == 0 {
+				continue
+			}
+			names := make([]string, 0, len(sus))
+			for _, c := range sus {
+				names = append(names, fmt.Sprintf("U+%04X", c))
+			}
+			out = append(out, fmt.Sprintf(
+				"permgate: %s 规则 %q 的 Content 含不可见/兼容字符（%s）——此前与明文命令恒失配（静默死字）；"+
+					"判定期已按 ASCII 兼容折叠，请改用可见 ASCII 字符书写规则（guardx#364）",
+				label, r.Content, strings.Join(names, " ")))
+		}
+	}
+	add("deny", rs.Deny)
+	add("ask", rs.Ask)
+	add("allow", rs.Allow)
+	return out
+}
+
 func mixedGlobContent(content string) bool {
 	if !strings.HasSuffix(content, ":*") {
 		return false
