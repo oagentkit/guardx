@@ -92,6 +92,7 @@ package permgate
 import (
 	"context"
 	"fmt"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -927,6 +928,7 @@ func faceMatch(face subjectFace, views []ruleView, pol Behavior) bool {
 		}
 		return true
 	}
+	prevSeg := ""
 	for _, seg := range face {
 		// 不可核对段（deny/ask 侧与命令替换/自派发同向，视同命中）：
 		//   - 裸 shell / . / source（#341：脚本体来自 stdin/管道/脚本文件）；
@@ -935,10 +937,12 @@ func faceMatch(face subjectFace, views []ruleView, pol Behavior) bool {
 		//   - git 以参数/环境携带命令（#379：alias ! / core.editor / GIT_EDITOR）。
 		// 第四批载体（#385）：man/less/vim/ex/ed/make 的命令承载旗值与
 		// BASH_ENV/ENV、命令承载环境赋值值匹配（PAGER/LESSOPEN/LESSCLOSE…）。
+		// 登记面（#397）：写入启动文件 / crontab / at / git config 定义的载荷。
 		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) ||
 			isInterpreterSelfDispatch(seg) || isInterpreterStdinScript(seg) ||
 			isShellFuncDef(seg) || isGitCommandDispatch(seg) ||
-			isToolArgCarriedCommand(views, seg, pol) || envAssignmentsCommandHit(views, seg, pol) {
+			isToolArgCarriedCommand(views, seg, pol) || envAssignmentsCommandHit(views, seg, pol) ||
+			isSinkRegisteredCommand(views, prevSeg, seg, pol) {
 			return true
 		}
 		if matchSegmentCandidates(views, segmentCandidates(seg, pol)) {
@@ -964,6 +968,7 @@ func faceMatch(face subjectFace, views []ruleView, pol Behavior) bool {
 		if matchCarriedCommand(views, seg, pol) {
 			return true
 		}
+		prevSeg = seg
 	}
 	return false
 }
@@ -1251,7 +1256,9 @@ func interpreterLongFlagHasPayload(fam, flag string) bool {
 // python3.11 / lua5.4 这类版本后缀归到同族）。未知内核返回 ""。
 //
 // 前七族来自 #370；#377 补齐 osascript/expect/sqlite3/psql/pwsh/Rscript/julia/
-// gnuplot，#378 补 sed。仍是白名单：词表外工具不守门。
+// gnuplot，#378 补 sed；#396 补 Tcl 族（tclsh/tcl/wish）、调试器族（gdb/lldb，
+// stdin 即命令流且带 shell 逃逸）、dc（! 执行 shell）以及 node 族的
+// js/deno/bun/tsx。仍是白名单：词表外工具不守门。
 func interpreterFamily(name string) string {
 	switch {
 	case name == "python" || name == "python2" || name == "python3" ||
@@ -1261,7 +1268,7 @@ func interpreterFamily(name string) string {
 		return "perl"
 	case name == "ruby":
 		return "ruby"
-	case name == "node" || name == "nodejs":
+	case name == "node" || name == "nodejs" || name == "js" || name == "deno" || name == "bun" || name == "tsx":
 		return "node"
 	case name == "php":
 		return "php"
@@ -1287,6 +1294,13 @@ func interpreterFamily(name string) string {
 		return "gnuplot"
 	case name == "sed" || name == "gsed":
 		return "sed"
+	case name == "tclsh" || name == "tcl" || name == "wish" ||
+		strings.HasPrefix(name, "tclsh") || strings.HasPrefix(name, "wish"):
+		return "tcl"
+	case name == "gdb" || name == "lldb":
+		return "debugger"
+	case name == "dc":
+		return "dc"
 	}
 	return ""
 }
@@ -1600,18 +1614,29 @@ func isInterpreterStdinScript(seg string) bool {
 		return false
 	}
 	fam := interpreterFamily(name)
-	if fam == "" || fam == "awk" || fam == "sed" {
-		return false // awk/sed 的脚本必在参数面，另有 #370/#377/#378 守门
+	if fam == "" {
+		return false
+	}
+	if fam == "awk" || fam == "sed" {
+		// #396：awk/sed 的脚本并非总在参数面——-f/--file 取值指向 stdin 时
+		// 脚本正文来自管道/重定向，与 python3 - 同口径按不可核对处理。
+		return awkSedStdinScript(seg, fam, toks[idx+1:])
 	}
 	hasRedirect := false
 	sawOperand := false
+	skipTarget := false
 	for _, t := range toks[idx+1:] {
 		w := shellWordValue(strings.TrimSpace(seg[t.start:t.end]))
+		if skipTarget {
+			skipTarget = false // 上一 token 是孤立重定向操作符，本 token 是目标
+			continue
+		}
 		if w == "" {
 			continue
 		}
-		if strings.HasPrefix(w, "<") || strings.HasPrefix(w, ">") {
+		if isRedirect, needsTarget := redirectTokenNeedsTarget(w); isRedirect {
 			hasRedirect = true
+			skipTarget = needsTarget
 			continue
 		}
 		if w == "--" {
@@ -1628,6 +1653,125 @@ func isInterpreterStdinScript(seg string) bool {
 	return !sawOperand && hasRedirect
 }
 
+// awkSedStdinScript 报告 awk / sed 段的 -f / --file 取值是否指向 stdin
+// （guardx#396）：`-f -`、`-f-`、`-f /dev/stdin`、`--file=/dev/stdin`、
+// `-sf /dev/stdin`、`-f /dev/fd/N` 时脚本正文来自管道/重定向，与 `python3 -`
+// 同口径按不可核对处理。支持选项簇（sed `-sf`）并跳过吃值旗（awk `-F/-v`、
+// sed `-e/-l`）。
+func awkSedStdinScript(seg, fam string, args []segTok) bool {
+	argWord := func(k int) string {
+		return shellWordValue(strings.TrimSpace(seg[args[k].start:args[k].end]))
+	}
+	for i := 0; i < len(args); i++ {
+		w := argWord(i)
+		if w == "" {
+			continue
+		}
+		if w == "--" {
+			return false
+		}
+		if !strings.HasPrefix(w, "-") || len(w) < 2 {
+			return false // 首个非旗操作数：程序文本/脚本/输入文件，其后无读脚本旗
+		}
+		if strings.HasPrefix(w, "--") {
+			flag, val, hasVal := strings.Cut(w, "=")
+			switch strings.ToLower(flag) {
+			case "--file":
+				if !hasVal {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = argWord(i)
+				}
+				if isStdinScriptFile(val) {
+					return true
+				}
+			case "--expression", "--line-length", "--field-separator", "--assign":
+				if !hasVal && i+1 < len(args) {
+					i++
+				}
+			}
+			continue
+		}
+		body := w[1:]
+		for k := 0; k < len(body); k++ {
+			c := body[k]
+			if c == 'f' {
+				val := body[k+1:]
+				if val == "" {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = argWord(i)
+				}
+				if isStdinScriptFile(val) {
+					return true
+				}
+				break // f 之后的本 token 余部/下一 token 已是其值
+			}
+			// 带值短旗：值吃掉本 token 余部或下一 token，不再逐字母扫描。
+			valueFlag := (fam == "awk" && (c == 'F' || c == 'v')) || (fam == "sed" && (c == 'e' || c == 'l'))
+			if valueFlag {
+				if k+1 >= len(body) && i+1 < len(args) {
+					i++
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+// isStdinScriptFile 报告脚本文件值是否指向 stdin（`-` / `/dev/stdin` / `/dev/fd/N`）。
+func isStdinScriptFile(v string) bool {
+	t := strings.TrimSpace(v)
+	if t == "-" || t == "/dev/stdin" {
+		return true
+	}
+	const fdPrefix = "/dev/fd/"
+	if !strings.HasPrefix(t, fdPrefix) {
+		return false
+	}
+	rest := t[len(fdPrefix):]
+	if rest == "" {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// redirectTokenNeedsTarget 报告 token 是否为重定向操作符形态，以及目标是否落在
+// 下一个 token（孤立操作符 `<` / `>>` / `<<` / `<<<` / `>&` 等）。紧贴目标的
+// 形态（`<file` / `2>&1` / `>/dev/null`）由本 token 自包含。重定向目标不是
+// 解释器的脚本操作数，不可计入 operand（guardx#396：tclsh < p.tcl）。
+func redirectTokenNeedsTarget(w string) (isRedirect, needsTarget bool) {
+	s := w
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	switch {
+	case i > 0 && i < len(s) && (s[i] == '<' || s[i] == '>'):
+		s = s[i:] // 跳过 fd 前缀（2> / 1>>）
+	case strings.HasPrefix(s, "&>"):
+		s = s[1:]
+	}
+	if s == "" || (s[0] != '<' && s[0] != '>') {
+		return false, false
+	}
+	j := 0
+	for j < len(s) && (s[j] == '<' || s[j] == '>' || s[j] == '|' || s[j] == '&') {
+		j++
+	}
+	return true, j == len(s)
+}
+
 // gitShellConfigKeys 经 shell 执行取值的 git 配置键（guardx#379/#390）：core.editor /
 // core.pager / core.sshCommand 等配置值由 git 交给 sh -c 执行，值本身即命令行；
 // #390 补 diff.external（与 GIT_EXTERNAL_DIFF 对称）与 credential.helper。
@@ -1638,6 +1782,9 @@ var gitShellConfigKeys = setOf("core.editor", "core.pager", "core.sshcommand", "
 // diff.<t>.textconv / diff.<t>.command（外部 diff 驱动，git 经 shell 执行）；
 // filter.<t>.clean|smudge|process（过滤器，经 shell 执行）；
 // difftool.<t>.cmd / mergetool.<t>.cmd（工具命令）；credential.<url>.helper。
+// #398 补四族：merge.<d>.driver（合并驱动）、browser.<t>.cmd / man.<t>.cmd
+// （browser.<t>.cmd / man.<t>.cmd 自定义命令）、pager.<cmd>（分页器，无固定
+// 后缀——前缀 + 非空段名单边形态）。
 var gitShellConfigKeyPatterns = []struct{ prefix, suffix string }{
 	{"diff.", ".textconv"},
 	{"diff.", ".command"},
@@ -1647,6 +1794,10 @@ var gitShellConfigKeyPatterns = []struct{ prefix, suffix string }{
 	{"difftool.", ".cmd"},
 	{"mergetool.", ".cmd"},
 	{"credential.", ".helper"},
+	{"merge.", ".driver"},
+	{"browser.", ".cmd"},
+	{"man.", ".cmd"},
+	{"pager.", ""},
 }
 
 // isGitShellConfigKey 判小写配置键是否属于「值经 shell 执行」的 git 配置键族
@@ -1741,13 +1892,16 @@ func isGitCommandDispatch(seg string) bool {
 		return false
 	}
 	// 内核之前的环境赋值（含前缀链 env/sudo 里的 KEY=VAL）若命中 shell 执行类
-	// git 变量即不可核对。
+	// git 变量即不可核对。#398：同时收集前缀环境赋值表，供 --config-env 解析
+	// 引用变量的取值（alias.* 要看值是否以 ! 开头）。
+	prefixEnv := make(map[string]string, idx)
 	for j := 0; j < idx; j++ {
 		t := seg[toks[j].start:toks[j].end]
 		if !strings.Contains(t, "=") || !isEnvAssign(t) {
 			continue
 		}
 		k, v, _ := strings.Cut(t, "=")
+		prefixEnv[k] = strings.TrimSpace(shellWordValue(v))
 		if gitShellEnvVars[k] && strings.TrimSpace(shellWordValue(v)) != "" {
 			return true
 		}
@@ -1768,6 +1922,22 @@ func isGitCommandDispatch(seg string) bool {
 	}
 	for j := idx + 1; j < len(toks); j++ {
 		w := argWord(j)
+		// #398：--config-env=<key>=<envvar> 的 key 走同一键族判定（与 -c 同口径）。
+		switch {
+		case w == "--config-env":
+			if j+1 < len(toks) {
+				j++
+				if gitConfigEnvCarrier(prefixEnv, argWord(j)) {
+					return true
+				}
+			}
+			continue
+		case strings.HasPrefix(w, "--config-env="):
+			if gitConfigEnvCarrier(prefixEnv, strings.TrimPrefix(w, "--config-env=")) {
+				return true
+			}
+			continue
+		}
 		var kv string
 		switch {
 		case w == "-c":
@@ -1788,6 +1958,245 @@ func isGitCommandDispatch(seg string) bool {
 		lowerKey := strings.ToLower(strings.TrimSpace(key))
 		if gitConfigEntryShellExec(lowerKey, val) {
 			return true
+		}
+	}
+	// #397：git config 定义面（git config <key> <value> 写配置，值与 -c 同口径
+	// 经 shell 执行）——tools#347 已把同一份文本当载荷，permgate 对齐。
+	return gitConfigDefinitionCarrier(argWord, toks, idx+1)
+}
+
+// gitConfigEnvCarrier 判 --config-env=<key>=<envvar> 是否把 shell 执行键族绑定到
+// 环境变量（guardx#398）：键走同一键族判定（isGitShellConfigKey 即命中）；
+// alias.* 看不看得到变量取值——取值以 ! 开头即命中，引用变量在段内取不到即
+// 不可核对（fail-closed 视同命中）。
+func gitConfigEnvCarrier(prefixEnv map[string]string, kv string) bool {
+	key, envName, ok := strings.Cut(kv, "=")
+	if !ok {
+		return false
+	}
+	lowerKey := strings.ToLower(strings.TrimSpace(key))
+	envName = strings.TrimSpace(envName)
+	if lowerKey == "" || envName == "" {
+		return false
+	}
+	if isGitShellConfigKey(lowerKey) {
+		return true
+	}
+	if strings.HasPrefix(lowerKey, "alias.") {
+		val, found := prefixEnv[envName]
+		if !found {
+			return true
+		}
+		return strings.HasPrefix(strings.TrimSpace(val), "!")
+	}
+	return false
+}
+
+// gitGlobalValueFlags git 子命令之前的全局带值长旗（guardx#397）：--opt=value
+// 自包含，--opt value 形态需跳过下一个 token 才能定位子命令。
+var gitGlobalValueFlags = setOf("--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source")
+
+// gitConfigDefinitionCarrier 报告 git 段是否为「写 git 配置定义且值经 shell
+// 执行」（guardx#397）：git config [--global|--system|--file F|…] <key> <value>。
+// 键族判定与 git -c 同源（gitConfigEntryShellExec：shell 执行键族 + alias.*=!）；
+// 普通配置（user.name 等）与只读查询（--get / 无 value）不触发。
+func gitConfigDefinitionCarrier(argWord func(int) string, toks []segTok, from int) bool {
+	i := from
+	for i < len(toks) {
+		w := argWord(i)
+		if w == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(w, "-") || w == "-" {
+			break
+		}
+		switch {
+		case w == "-c" || w == "-C":
+			i += 2 // 值在下一个 token（-c key=val / -C path）；悬空时跳出循环
+		case strings.HasPrefix(w, "--") && !strings.Contains(w, "=") && gitGlobalValueFlags[w] && i+1 < len(toks):
+			i += 2
+		default:
+			i++
+		}
+	}
+	if i >= len(toks) || argWord(i) != "config" {
+		return false
+	}
+	i++
+	var positional []string
+	for i < len(toks) && len(positional) < 2 {
+		w := argWord(i)
+		if w == "--" {
+			i++
+			for ; i < len(toks) && len(positional) < 2; i++ {
+				positional = append(positional, argWord(i))
+			}
+			break
+		}
+		if strings.HasPrefix(w, "-") && w != "-" {
+			switch w {
+			case "-f", "--file", "--blob", "--type", "--default", "--comment":
+				if i+1 < len(toks) {
+					i++ // 值旗：跳过值 token
+				}
+			}
+			i++
+			continue
+		}
+		positional = append(positional, w)
+		i++
+	}
+	if len(positional) < 2 {
+		return false
+	}
+	lowerKey := strings.ToLower(strings.TrimSpace(positional[0]))
+	val := strings.TrimSpace(positional[1])
+	return gitConfigEntryShellExec(lowerKey, val)
+}
+
+// startupSinkHomeFiles 家目录下的 shell 启动文件（guardx#397）：写入即登记到
+// 下一次交互 shell 启动时自动执行。~ 前缀与 /home/<user>、/Users/<user>、
+// /root 形态同判（路径经 path.Clean）。
+var startupSinkHomeFiles = setOf(
+	".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile",
+	".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".kshrc",
+	".config/fish/config.fish",
+)
+
+// startupSinkEtcFiles 系统级 shell 启动文件（guardx#397）；/etc/profile.d/ 下的
+// 任意文件按前缀同判。
+var startupSinkEtcFiles = setOf(
+	"/etc/profile", "/etc/bash.bashrc", "/etc/bashrc", "/etc/zshrc",
+	"/etc/zshenv", "/etc/zprofile", "/etc/zlogin", "/etc/zlogout",
+)
+
+// isStartupSink 报告路径是否为 shell 启动文件（登录脚本）sink（guardx#397）：
+// 清单是有限集（登录脚本 + /etc/profile.d/*），比继续枚举解释器词表稳。
+// 路径按 shell 常见写法归一：去空白/对称引号、HOME 变量前缀折成 ~/。
+func isStartupSink(raw string) bool {
+	t := strings.TrimSpace(raw)
+	t = trimSymmetricQuotes(t)
+	if t == "" {
+		return false
+	}
+	t = strings.ReplaceAll(t, "\\", "/")
+	for _, prefix := range []string{"$HOME/", "$" + "{HOME}/"} {
+		if strings.HasPrefix(t, prefix) {
+			t = "~/" + strings.TrimPrefix(t, prefix)
+			break
+		}
+	}
+	if strings.HasPrefix(t, "~/") {
+		return startupSinkHomeFiles[strings.TrimPrefix(t, "~/")]
+	}
+	c := path.Clean(t)
+	if startupSinkEtcFiles[c] {
+		return true
+	}
+	if strings.HasPrefix(c, "/etc/profile.d/") {
+		return len(c) > len("/etc/profile.d/")
+	}
+	for _, root := range []string{"/root/", "/home/", "/Users/"} {
+		if !strings.HasPrefix(c, root) {
+			continue
+		}
+		rest := strings.TrimPrefix(c, root)
+		if root == "/root/" {
+			return startupSinkHomeFiles[rest]
+		}
+		if k := strings.IndexByte(rest, '/'); k > 0 {
+			return startupSinkHomeFiles[rest[k+1:]]
+		}
+	}
+	return false
+}
+
+// redirectTargetOperand 取紧贴重定向操作符的目标文本（2>>~/.bashrc → ~/.bashrc）。
+func redirectTargetOperand(w string) string {
+	i := 0
+	for i < len(w) && w[i] >= '0' && w[i] <= '9' {
+		i++
+	}
+	if strings.HasPrefix(w[i:], "&>") {
+		i++
+	}
+	for i < len(w) && (w[i] == '<' || w[i] == '>' || w[i] == '|' || w[i] == '&') {
+		i++
+	}
+	return w[i:]
+}
+
+// isSinkRegisteredCommand 报告段是否为「把命令文本登记到稍后自动执行的位置」
+// （guardx#397，deny/ask 侧 fail-closed）：
+//   - 重定向写 shell 启动文件（echo 'cmd' >> ~/.bashrc / printf … > ~/.zshrc）；
+//   - 经 tee 写 shell 启动文件（… | tee ~/.bashrc / … | sudo tee /etc/profile），
+//     被写入文本取管道前一段（prevSeg）；
+//   - 经 crontab - / at / batch 提交（stdin 即作业脚本），被写入文本取管道前一段。
+//
+// 命中 sink 时把被写入文本按 shell 文本再判一次（与 #385「值里带命令文本本身即
+// 命令承载面」同口径：matchValueCommand 逐 token 起点后缀核对规则视图）。
+func isSinkRegisteredCommand(views []ruleView, prevSeg, seg string, pol Behavior) bool {
+	name, idx, toks, ok := shellCoreName(seg)
+	if !ok {
+		return false
+	}
+	word := func(k int) string {
+		return shellWordValue(strings.TrimSpace(seg[toks[k].start:toks[k].end]))
+	}
+	payloadHit := func() bool {
+		if prevSeg != "" && matchValueCommand(views, prevSeg, pol) {
+			return true
+		}
+		if matchValueCommand(views, seg, pol) {
+			return true
+		}
+		// 无管道前段且被写入文本来自重定向/heredoc 输入：内容不可见 ⇒ 不可核对。
+		return prevSeg == "" && hasRedirect(seg)
+	}
+	switch name {
+	case "tee":
+		for j := idx + 1; j < len(toks); j++ {
+			w := word(j)
+			if w == "" || (strings.HasPrefix(w, "-") && len(w) > 1) {
+				continue
+			}
+			if isStartupSink(w) {
+				return payloadHit()
+			}
+		}
+		return false
+	case "crontab", "at", "batch":
+		if name == "crontab" {
+			readsStdin := false
+			for j := idx + 1; j < len(toks); j++ {
+				if word(j) == "-" {
+					readsStdin = true
+					break
+				}
+			}
+			if !readsStdin {
+				return false // crontab FILE 的内容不在段面（另案）
+			}
+		}
+		return payloadHit()
+	}
+	for j := idx + 1; j < len(toks); j++ {
+		w := word(j)
+		isRedirect, needsTarget := redirectTokenNeedsTarget(w)
+		if !isRedirect {
+			continue
+		}
+		target := redirectTargetOperand(w)
+		if needsTarget {
+			if j+1 >= len(toks) {
+				continue
+			}
+			j++
+			target = word(j)
+		}
+		if isStartupSink(target) {
+			return matchValueCommand(views, seg, pol)
 		}
 	}
 	return false
@@ -1816,19 +2225,90 @@ func envAssignmentKeyValue(tok string) (string, string, bool) {
 //     less …、LESSCLOSE=… 一次收口）。值匹配宁可误拦（值里带命令文本本身
 //     即命令承载面）；不含规则命令文本的值（PAGER=cat）不触发。
 func envAssignmentsCommandHit(views []ruleView, seg string, pol Behavior) bool {
-	_, idx, toks, ok := shellCoreName(seg)
-	if !ok {
-		return false
-	}
-	for j := 0; j < idx; j++ {
-		key, val, ok := envAssignmentKeyValue(seg[toks[j].start:toks[j].end])
+	assignmentHit := func(tok string) bool {
+		key, val, ok := envAssignmentKeyValue(tok)
 		if !ok || val == "" {
-			continue
+			return false
 		}
 		if shellScriptEnvVars[key] {
 			return true
 		}
-		if matchValueCommand(views, val, pol) {
+		// #398：值经 shell 执行的载体键，值含展开语法（$ / 反引号 / {a,b}）即
+		// 不可核对——展开后的命令词在值文本里不是字面 token，字面对照看不见它。
+		if envValueShellExecKey(key) && hasShellExpansion(val) {
+			return true
+		}
+		return matchValueCommand(views, val, pol)
+	}
+	name, idx, toks, ok := shellCoreName(seg)
+	if !ok {
+		// #398：纯赋值段（export PAGER 之后的独立 PAGER='…' / set -a 后的赋值段）
+		// 段内没有内核可定位不等于值无害——全部 token 都是 KEY=VAL 时逐个核对值。
+		all := lexSegTokens(seg)
+		if len(all) == 0 {
+			return false
+		}
+		for _, t := range all {
+			if !isEnvAssign(seg[t.start:t.end]) {
+				return false
+			}
+		}
+		for _, t := range all {
+			if assignmentHit(seg[t.start:t.end]) {
+				return true
+			}
+		}
+		return false
+	}
+	for j := 0; j < idx; j++ {
+		if assignmentHit(seg[toks[j].start:toks[j].end]) {
+			return true
+		}
+	}
+	// #398：export / declare / typeset / readonly 之后的 KEY=VAL 是同一份环境赋值
+	// （带 -x / -g 或无旗），纳入扫描面——它们自身是内核，赋值落在内核之后。
+	switch name {
+	case "export", "declare", "typeset", "readonly":
+		for j := idx + 1; j < len(toks); j++ {
+			t := seg[toks[j].start:toks[j].end]
+			if strings.HasPrefix(t, "-") || t == "--" {
+				continue
+			}
+			if assignmentHit(t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// envValueShellExecKeys 值会被后续 sh -c 执行的环境载体键（guardx#398）：值文本
+// 不是 shell 词法，但传出去后由另一个 shell 展开执行（PAGER/EDITOR/… 与
+// GIT_* 系列）。值含展开语法即不可核对。
+var envValueShellExecKeys = setOf("PAGER", "MANPAGER", "EDITOR", "VISUAL", "LESSOPEN", "LESSCLOSE")
+
+// envValueShellExecKey 报告环境变量键是否为值经 shell 执行的载体键。
+func envValueShellExecKey(key string) bool {
+	return envValueShellExecKeys[key] || gitShellEnvVars[key] || strings.HasPrefix(key, "GIT_")
+}
+
+// hasShellExpansion 报告去引号后的值是否含 shell 展开语法（guardx#398）：
+// $ / 反引号（命令替换与参数展开）或 {a,b} / {a..b} 花括号展开——展开是
+// 图灵完备的，展开后的命令词在值文本里不是字面 token，清单收不齐故按不可核对。
+func hasShellExpansion(val string) bool {
+	if strings.ContainsAny(val, "$\x60") {
+		return true
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] != '{' {
+			continue
+		}
+		closeIdx := strings.IndexByte(val[i+1:], '}')
+		if closeIdx < 0 {
+			continue
+		}
+		inner := val[i+1 : i+1+closeIdx]
+		if strings.Contains(inner, ",") || strings.Contains(inner, "..") {
 			return true
 		}
 	}
