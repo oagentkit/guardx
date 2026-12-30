@@ -2,6 +2,44 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.15] — 2026-12-30
+
+### 修复(permgate)：环境赋值导出面、值内展开守门与 git 配置键族补齐
+
+#398：#394 之后残余三类——
+- X1 envAssignmentsCommandHit 扫描 export/declare/typeset/readonly 之后的
+  KEY=VAL；纯赋值段（set -a 后的独立赋值 / export 后再赋值）逐个值核对；
+- X2 值经 shell 执行的载体键（PAGER/EDITOR/VISUAL/GIT_* 等）值含展开语法
+  （$、反引号、{a,b}/{a..b}）即不可核对；
+- G gitShellConfigKeyPatterns 补 merge.<d>.driver / browser.<t>.cmd /
+  man.<t>.cmd / pager.<cmd>，--config-env=<key>=<envvar> 走同一键族判定。
+回归：permgate/issue398_test.go（旧实现 18 条载体判 allow → 新实现全 deny）。
+Refs #398
+
+### 修复(permgate)：登记面载荷纳入判定——git config 定义与启动文件/调度器 sink
+
+#397：deny 规则文本字面出现在命令行里、但写入目标是启动文件 / crontab /
+at / git config 定义时在 yolo 下判 allow——
+- git config <key> <value> 与 git -c 同口径走 gitConfigEntryShellExec（shell
+  执行键族 + alias.*=!），普通配置与只读查询不触发；
+- 重定向 / tee / crontab - / at / batch 写入 shell 启动文件（登录脚本 +
+  /etc/profile.d/*）时，把被写入文本按 shell 文本再判一次（matchValueCommand）；
+- isGitCommandDispatch 识别 git 子命令前的全局旗以定位 config 子命令。
+回归：permgate/issue397_test.go（旧实现 18 条登记面载体判 allow → 新实现全 deny）。
+Refs #397
+
+### 修复(permgate)：词表外解释器/调试器 stdin 脚本与 awk/sed -f stdin 守门
+
+#396：stdin 即程序的词表外解释器与调试器——
+- interpreterFamily 补 Tcl 族（tclsh/tcl/wish）、调试器族（gdb/lldb）、dc，
+  js/deno/bun/tsx 归 node 族；
+- awk/sed 的 -f/--file 取值指向 stdin（-f - / -f- / --file=/dev/stdin /
+  -sf /dev/stdin / /dev/fd/N）按「解释器从 stdin 读脚本」处理；
+- isInterpreterStdinScript 跳过重定向目标 token（tclsh < p.tcl 的 p.tcl 是
+  重定向目标而非脚本操作数）。
+回归：permgate/issue396_test.go（旧实现 24 条载体判 allow → 新实现全 deny）。
+Refs #396
+
 ## [v0.34.14] — 2026-12-30
 
 ### 修复(permgate)：补齐 #390 残余四类载体——值匹配按控制符切段、GIT_CONFIG_PARAMETERS、git -c 驱动键族、管道 stdin 解释器
