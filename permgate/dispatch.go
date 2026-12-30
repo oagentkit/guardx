@@ -994,6 +994,51 @@ func stripFuncDef(cur string, toks []segTok) (string, bool) {
 	return "", false
 }
 
+// shellFuncDefName 识别段首 shell 函数定义语法（`NAME()` / `NAME ()` /
+// `function NAME [()]`，guardx#375），命中返回函数名。只认未加引号/转义的
+// 定义头（`"r()"` 是命令名不是定义）。
+func shellFuncDefName(seg string) (string, bool) {
+	toks := lexSegTokens(seg)
+	if len(toks) == 0 {
+		return "", false
+	}
+	first := seg[toks[0].start:toks[0].end]
+	if strings.ContainsAny(first, "'\"\\") {
+		return "", false
+	}
+	if strings.ToLower(first) == "function" {
+		if len(toks) < 2 {
+			return "", false
+		}
+		second := seg[toks[1].start:toks[1].end]
+		if strings.ContainsAny(second, "'\"\\") {
+			return "", false
+		}
+		name := strings.TrimSuffix(second, "(){")
+		name = strings.TrimSuffix(name, "()")
+		name = strings.TrimSuffix(name, "(")
+		if isShellName(name) {
+			return name, true
+		}
+		return "", false
+	}
+	if k := strings.Index(first, "()"); k > 0 && isShellName(first[:k]) {
+		return first[:k], true
+	}
+	if len(toks) >= 2 && isShellName(first) && seg[toks[1].start:toks[1].end] == "()" {
+		return first, true
+	}
+	return "", false
+}
+
+// isShellFuncDef 报告段首是否为 shell 函数定义语法（guardx#375）：`r() { rm "$@"; }; r -rf /tmp/x`
+// 的定义与调用在同一命令串内自足，调用实参对规则不可见——deny/ask 侧按不可
+// 核对视同命中（与 #341 裸 shell 同向）。
+func isShellFuncDef(seg string) bool {
+	_, ok := shellFuncDefName(seg)
+	return ok
+}
+
 // stripCaseClause 在 `case … in` 之后找第一个非引号/未转义 `)`，返回其后的
 // 命令文本（guardx#319 的常见单层 clause 形态）。
 func stripCaseClause(cur string, toks []segTok) (string, bool) {
@@ -1503,15 +1548,22 @@ func wholeQuotedWord(tok string) (string, bool) {
 	return "", false
 }
 
-// cFlagCluster 选项簇是否为含 c 的派发旗（-c / -lc / -ec 形态）。口径沿用
-// 既有判定并放行大小写：短横线打头、全字母、**c 的前后各 ≤3 个
-// 字母**——`--rcfile`/`--config` 这类恰含 c 的长选项不得被当成派发旗（否则
-// -c 的真实脚本体被错当 operand 漏解）。
+// shellLongCFlags 显式登记的 shell 长形态派发旗（guardx#382）：`--` 打头的
+// 长选项只认登记在这里的「命令即值」旗；其余长选项（`--norc`/`--noprofile`/
+// `--posix`/`--rcfile`…）一律不算派发旗——此前「c 前后 ≤3 字母」启发式把
+// `--norc` 当成含 c 的派发旗，其后一个 token（真正的 `-c`）被误当脚本体，
+// 载荷再也轮不到解包。
+var shellLongCFlags = setOf("--command", "--cmd")
+
+// cFlagCluster 选项簇是否为含 c 的派发旗（-c / -lc / -ec 形态）。`--` 长选项
+// 只认 shellLongCFlags 显式登记项（guardx#382）；短簇沿用既有口径并放行
+// 大小写：短横线打头、全字母、**c 的前后各 ≤3 个字母**——`--rcfile`/`--config`
+// 这类恰含 c 的长选项不得被当成派发旗（否则 -c 的真实脚本体被错当 operand 漏解）。
 func cFlagCluster(t string) bool {
 	var body string
 	switch {
 	case strings.HasPrefix(t, "--"):
-		body = strings.ToLower(strings.TrimPrefix(t, "--"))
+		return shellLongCFlags[strings.ToLower(t)]
 	case strings.HasPrefix(t, "-"):
 		body = strings.ToLower(strings.TrimPrefix(t, "-"))
 	default:
@@ -1727,25 +1779,43 @@ const (
 )
 
 // braceSegmentVariants 枚举一段文本的 bash 花括号展开产物（按空白切 token，
-// 逐 token 展开后取有界笛卡尔积；空备选词按 bash 语义丢弃）。ok=false 表示
-// 段内含可展开花括号但超出有界展开上限/深度 ⇒ 不可核对，调用方按命中处理。
+// 逐 token 展开；空备选词按 bash 语义丢弃）。guardx#376：花括号展开是**词展开**
+// ——一个 token 展开出的 N 个词是同一条命令里的 N 个相邻 argv 词
+// （`rm {-rf,/tmp/x}` 的真实 argv 是一条 `rm -rf /tmp/x`，不是 `rm -rf`、
+// `rm /tmp/x` 两条伪命令）。产出两类变体：
+//   - 完整词展开变体：全部 token 的展开词按序拼成一条 argv（bash 真实产物，
+//     使 exact 规则与跨位前缀规则能核对到逐字相同的 argv）；
+//   - 逐词选择变体（#369 保守超集）：每个 token 任选一个展开词拼一条（花括号
+//     未完全展开的 argv 片段，宁可误拦）。
+//
+// 任一变体命中即命中；ok=false 表示段内含可展开花括号但超出有界展开上限/
+// 深度 ⇒ 不可核对，调用方按命中处理。
 func braceSegmentVariants(seg string) (variants []string, ok bool) {
 	toks := lexSegTokens(seg)
 	if len(toks) == 0 {
 		return []string{seg}, true
 	}
 	products := []string{""}
+	var argvWords []string
 	for _, t := range toks {
 		words, wok := expandBraceWord(seg[t.start:t.end], 0)
 		if !wok {
 			return nil, false
 		}
-		next := make([]string, 0, len(products)*len(words))
+		usable := make([]string, 0, len(words))
+		for _, w := range words {
+			if w == "" {
+				continue // 空备选展开为空词，bash 丢弃
+			}
+			usable = append(usable, w)
+		}
+		argvWords = append(argvWords, usable...)
+		if len(usable) == 0 {
+			continue
+		}
+		next := make([]string, 0, len(products)*len(usable))
 		for _, p := range products {
-			for _, w := range words {
-				if w == "" {
-					continue // 空备选展开为空词，bash 丢弃
-				}
+			for _, w := range usable {
 				var v string
 				if p == "" {
 					v = w
@@ -1758,14 +1828,29 @@ func braceSegmentVariants(seg string) (variants []string, ok bool) {
 				}
 			}
 		}
-		if len(next) > 0 {
-			products = next
-		}
+		products = next
 	}
-	if len(products) == 0 {
+	if len(argvWords) > maxBraceExpansions {
+		return nil, false
+	}
+	seen := make(map[string]bool, len(products)+1)
+	out := make([]string, 0, len(products)+1)
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	add(strings.Join(argvWords, " "))
+	for _, p := range products {
+		add(p)
+	}
+	if len(out) == 0 {
 		return []string{seg}, true
 	}
-	return products, true
+	return out, true
 }
 
 // expandBraceWord 对单个词做花括号展开（递归处理前缀/后缀与嵌套花括号）。

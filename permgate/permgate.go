@@ -928,16 +928,22 @@ func faceMatch(face subjectFace, views []ruleView, pol Behavior) bool {
 		return true
 	}
 	for _, seg := range face {
-		// 不可核对裸 shell 段（guardx#341：脚本体来自 stdin/管道/脚本文件，
-		// 以及 . / source）：deny/ask 侧与命令替换/自派发同向，视同命中。
-		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) || isInterpreterSelfDispatch(seg) {
+		// 不可核对段（deny/ask 侧与命令替换/自派发同向，视同命中）：
+		//   - 裸 shell / . / source（#341：脚本体来自 stdin/管道/脚本文件）；
+		//   - 解释器内联代码/元命令/解释器 stdin 脚本（#370/#377/#378/#380）；
+		//   - shell 函数定义+调用同串（#375：调用实参对定义体不可核对）；
+		//   - git 以参数/环境携带命令（#379：alias ! / core.editor / GIT_EDITOR）。
+		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) ||
+			isInterpreterSelfDispatch(seg) || isInterpreterStdinScript(seg) ||
+			isShellFuncDef(seg) || isGitCommandDispatch(seg) {
 			return true
 		}
 		if matchSegmentCandidates(views, segmentCandidates(seg, pol)) {
 			return true
 		}
-		// 花括号展开（guardx#369）：枚举有界展开产物逐个核对，任一命中即命中；
-		// 无法安全展开时不可核对，按 fail-closed 视同命中（allow 侧不走此路径）。
+		// 花括号展开（guardx#369/#376）：枚举有界展开产物（含完整词展开 argv）
+		// 逐个核对，任一命中即命中；无法安全展开时不可核对，按 fail-closed
+		// 视同命中（allow 侧不走此路径）。
 		variants, braceOK := braceSegmentVariants(seg)
 		if !braceOK {
 			return true
@@ -949,6 +955,11 @@ func faceMatch(face subjectFace, views []ruleView, pol Behavior) bool {
 			if matchSegmentCandidates(views, segmentCandidates(v, pol)) {
 				return true
 			}
+		}
+		// 参数携带内层命令的载体（#382 第三批：toybox/cmake -E/gdb/lldb/capsh/
+		// script FILE cmd）：后续任一 token 起的后缀命中规则即命中。
+		if matchCarriedCommand(views, seg, pol) {
+			return true
 		}
 	}
 	return false
@@ -1155,14 +1166,20 @@ func hasSelfDispatch(seg string) bool {
 	return false
 }
 
-// isInterpreterSelfDispatch 报告段是否为「解释器内联代码自派发」形态
-// （guardx#370）：python -c / perl -e / ruby -e / node -e / php -r / lua -e
-// 之类把代码当参数传给解释器的调用，以及 awk 程序文本里的 system() 或
-// 命令管线（`|`）。载荷不是 shell 词法，拆段/规则匹配看不见内层命令
+// isInterpreterSelfDispatch 报告段是否为「解释器内联代码/元命令自派发」形态
+// （guardx#370/#377/#378）：python -c / perl -e / ruby -e / node -e / php -r /
+// lua -e 之类把代码当参数传给解释器的调用、awk 程序文本里的 system() 或命令
+// 管线（`|`）、osascript/expect/psql/pwsh/Rscript/julia/gnuplot 的内联代码
+// 旗标（-e/-c/-Command…）、sqlite3 的 `.shell`/`.system` dot-command、GNU sed
+// 的 e 命令 / s///e 旗标。载荷不是 shell 词法，拆段/规则匹配看不见内层命令
 // （python3 -c 'os.system("rm -rf /")' 的 rm 不在任何 shell 段面里），
 // deny/ask 侧按 #309/#341 同口径 fail-closed：视为「载荷不可 shell 核对」
 // ⇒ 视同命中（宁可误拦）。allow 侧不调用本函数（允许解释器即接受其载荷，
 // 维持现状）。
+//
+// ⚠️ 词表边界（guardx#377）：interpreterFamily 是**白名单**——未登记的
+// 「参数携带可执行文本」工具不在此守门面内（判定失明、deny 失配即 yolo 下
+// 放行）；新载体须在 interpreterFamily 显式登记并补回归用例。
 func isInterpreterSelfDispatch(seg string) bool {
 	name, idx, toks, ok := shellCoreName(seg)
 	if !ok {
@@ -1173,8 +1190,13 @@ func isInterpreterSelfDispatch(seg string) bool {
 		return false
 	}
 	args := toks[idx+1:]
-	if fam == "awk" {
+	switch fam {
+	case "awk":
 		return awkProgramSelfDispatch(seg, args)
+	case "sqlite3":
+		return sqlite3SelfDispatch(seg, args)
+	case "sed":
+		return sedSelfDispatch(seg, args)
 	}
 	for _, t := range args {
 		w := shellWordValue(strings.TrimSpace(seg[t.start:t.end]))
@@ -1185,9 +1207,7 @@ func isInterpreterSelfDispatch(seg string) bool {
 			break
 		}
 		if strings.HasPrefix(w, "--") {
-			flag := strings.ToLower(w)
-			if fam == "node" && (flag == "--eval" || strings.HasPrefix(flag, "--eval=") ||
-				flag == "--print" || strings.HasPrefix(flag, "--print=")) {
+			if interpreterLongFlagHasPayload(fam, strings.ToLower(w)) {
 				return true
 			}
 			continue
@@ -1202,8 +1222,33 @@ func isInterpreterSelfDispatch(seg string) bool {
 	return false
 }
 
+// interpreterLongFlagHasPayload 报告长旗标（含 `--flag=值` 形态，flag 已小写）
+// 是否为本族的「代码即参数」旗标。
+func interpreterLongFlagHasPayload(fam, flag string) bool {
+	has := func(names ...string) bool {
+		for _, n := range names {
+			if flag == n || strings.HasPrefix(flag, n+"=") {
+				return true
+			}
+		}
+		return false
+	}
+	switch fam {
+	case "node":
+		return has("--eval", "--print")
+	case "julia":
+		return has("--eval")
+	case "pwsh":
+		return has("--command", "--encodedcommand")
+	}
+	return false
+}
+
 // interpreterFamily 解释器内核名归一（dispatchName 已取 basename + 小写；
 // python3.11 / lua5.4 这类版本后缀归到同族）。未知内核返回 ""。
+//
+// 前七族来自 #370；#377 补齐 osascript/expect/sqlite3/psql/pwsh/Rscript/julia/
+// gnuplot，#378 补 sed。仍是白名单：词表外工具不守门。
 func interpreterFamily(name string) string {
 	switch {
 	case name == "python" || name == "python2" || name == "python3" ||
@@ -1221,6 +1266,24 @@ func interpreterFamily(name string) string {
 		return "lua"
 	case name == "awk" || name == "gawk" || name == "mawk" || name == "nawk":
 		return "awk"
+	case name == "osascript":
+		return "osascript"
+	case name == "expect":
+		return "expect"
+	case name == "sqlite3" || strings.HasPrefix(name, "sqlite3."):
+		return "sqlite3"
+	case name == "psql":
+		return "psql"
+	case name == "pwsh" || name == "powershell":
+		return "pwsh"
+	case name == "rscript":
+		return "rscript"
+	case name == "julia":
+		return "julia"
+	case name == "gnuplot":
+		return "gnuplot"
+	case name == "sed" || name == "gsed":
+		return "sed"
 	}
 	return ""
 }
@@ -1259,6 +1322,23 @@ func shortFlagHasInterpreterPayload(fam, body string) bool {
 		return letter('e') || letter('p')
 	case "php":
 		return letter('r')
+	case "osascript", "rscript", "julia", "gnuplot":
+		return letter('e')
+	case "expect", "psql":
+		return letter('c')
+	case "pwsh":
+		return pwshPayloadFlag(body)
+	}
+	return false
+}
+
+// pwshPayloadFlag 报告 PowerShell 单横线旗（`-Command` / `-EncodedCommand`）
+// 或短旗 `-c` 是否为代码载荷入口（大小写不敏感，整词匹配——避免
+// `-ExecutionPolicy` 这类含 c 字样的旗被簇启发式误判，guardx#377）。
+func pwshPayloadFlag(body string) bool {
+	switch strings.ToLower(body) {
+	case "c", "command", "encodedcommand":
+		return true
 	}
 	return false
 }
@@ -1308,6 +1388,391 @@ func awkProgramSpawns(prog string) bool {
 			return true
 		}
 		i = i + k + len(kw)
+	}
+	return false
+}
+
+// sqlite3SelfDispatch 报告 sqlite3 调用参数是否含 dot-command 的 shell 出口
+// （`.shell CMD` / `.system CMD` 经 shell 执行，guardx#377）：载荷不是 shell
+// 词法，deny/ask 侧按不可核对视同命中。
+func sqlite3SelfDispatch(seg string, args []segTok) bool {
+	for _, t := range args {
+		w := shellWordValue(strings.TrimSpace(seg[t.start:t.end]))
+		for _, line := range strings.Split(w, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, ".shell") || strings.HasPrefix(line, ".system") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sedSelfDispatch 报告 sed 调用是否为 GNU sed 的 e 命令 / s///e 旗标形态
+// （guardx#378）：s 命令末尾的 e 旗标把替换结果当 shell 命令执行，e 命令把
+// 模式空间（输入行）当 shell 命令执行——载荷可能是参数也可能是 stdin 输入。
+// 脚本从 -e/--expression 的值或首个非旗操作数取；-f/--file 脚本文件不在此
+// 守门面。
+func sedSelfDispatch(seg string, args []segTok) bool {
+	var scripts []string
+	sawFileScript := false
+	argWord := func(k int) string {
+		return shellWordValue(strings.TrimSpace(seg[args[k].start:args[k].end]))
+	}
+	for i := 0; i < len(args); i++ {
+		w := argWord(i)
+		if w == "" {
+			continue
+		}
+		if w == "--" {
+			// -- 之后全是操作数：首个即脚本（若无 -e/-f）。
+			if i+1 < len(args) && len(scripts) == 0 && !sawFileScript {
+				scripts = append(scripts, argWord(i+1))
+			}
+			break
+		}
+		if strings.HasPrefix(w, "-") && len(w) > 1 {
+			switch {
+			case w == "-e" || w == "--expression":
+				if i+1 < len(args) {
+					scripts = append(scripts, argWord(i+1))
+					i++
+				}
+			case strings.HasPrefix(w, "--expression="):
+				scripts = append(scripts, strings.TrimPrefix(w, "--expression="))
+			case strings.HasPrefix(w, "-e") && len(w) > 2:
+				scripts = append(scripts, strings.TrimPrefix(w, "-e"))
+			case w == "-f" || w == "--file":
+				sawFileScript = true
+				if i+1 < len(args) {
+					i++
+				}
+			case strings.HasPrefix(w, "--file=") || (strings.HasPrefix(w, "-f") && len(w) > 2):
+				sawFileScript = true
+			case w == "-l" || w == "--line-length":
+				if i+1 < len(args) {
+					i++ // 值在下一 token
+				}
+			}
+			continue
+		}
+		if len(scripts) == 0 && !sawFileScript {
+			scripts = append(scripts, w)
+			continue
+		}
+		break // 之后是输入文件
+	}
+	for _, s := range scripts {
+		if sedScriptRunsCommands(s) {
+			return true
+		}
+	}
+	return false
+}
+
+// sedScriptRunsCommands 报告 sed 脚本文本是否含 GNU 的 e 命令或 s 命令的 e
+// 旗标（guardx#378）。按 sed 命令语法扫描：跳过空白/分隔符/注释/可选地址
+// （行号、$、/regex/、\,regex,），再读命令词——e 即命中；s 按定界符跳过正则
+// 与替换串后检查旗标串里是否含 e；其余命令跳到下一个分隔符。
+func sedScriptRunsCommands(script string) bool {
+	i, n := 0, len(script)
+	for i < n {
+		c := script[i]
+		if c == ' ' || c == '\t' || c == ';' || c == '\n' {
+			i++
+			continue
+		}
+		if c == '#' {
+			for i < n && script[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// 可选地址（最多两个，逗号分隔）。
+		for addr, addrDone := 0, false; addr < 2 && i < n && !addrDone; addr++ {
+			switch {
+			case script[i] == '/':
+				i = skipSedDelimited(script, i+1, '/')
+			case script[i] == '\\' && i+1 < n:
+				delim := script[i+1]
+				i = skipSedDelimited(script, i+2, delim)
+			case script[i] == '$' || (script[i] >= '0' && script[i] <= '9'):
+				for i < n {
+					ch := script[i]
+					if ch != '$' && (ch < '0' || ch > '9') && ch != '~' && ch != '+' {
+						break
+					}
+					i++
+				}
+			default:
+				addrDone = true
+			}
+			if addrDone {
+				break
+			}
+			// 地址修饰旗（I/M）与范围逗号。
+			if i < n && (script[i] == 'I' || script[i] == 'M') {
+				i++
+			}
+			if i < n && script[i] == ',' {
+				i++
+				for i < n && (script[i] == ' ' || script[i] == '\t') {
+					i++
+				}
+				continue
+			}
+			break
+		}
+		for i < n && (script[i] == ' ' || script[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		cmd := script[i]
+		i++
+		switch cmd {
+		case 'e':
+			return true // GNU e 命令：模式空间（或其后文本）即 shell 命令
+		case 's':
+			if i >= n {
+				return false
+			}
+			delim := script[i]
+			i = skipSedDelimited(script, i+1, delim)
+			i = skipSedDelimited(script, i, delim)
+			start := i
+			for i < n && script[i] != ';' && script[i] != '\n' && script[i] != ' ' && script[i] != '\t' {
+				i++
+			}
+			if strings.IndexByte(script[start:i], 'e') >= 0 {
+				return true // s///e：替换结果当 shell 命令执行
+			}
+		case 'y':
+			if i >= n {
+				return false
+			}
+			delim := script[i]
+			i = skipSedDelimited(script, i+1, delim)
+			i = skipSedDelimited(script, i, delim)
+		case 'a', 'i', 'c', 'r', 'R', 'w', 'W':
+			// 其后是文本到行尾（可能是任意字面），跳过该行剩余。
+			for i < n && script[i] != '\n' {
+				i++
+			}
+		default:
+			for i < n && script[i] != ';' && script[i] != '\n' {
+				i++
+			}
+		}
+	}
+	return false
+}
+
+// skipSedDelimited 从 i 起越过 sed 定界文本，返回闭合 delim 之后的下标（转义
+// 的 \<delim> 不算闭合）；未闭合返回 len。
+func skipSedDelimited(s string, i int, delim byte) int {
+	for i < len(s) {
+		if s[i] == '\\' && i+1 < len(s) {
+			i += 2
+			continue
+		}
+		if s[i] == delim {
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+// isInterpreterStdinScript 报告段是否为「解释器族从 stdin 读脚本」的不可核对
+// 形态（guardx#380）：脚本操作数为 `-`（python3 - / perl - / ruby - …），或无
+// 脚本文件操作数且段内带 stdin 重定向（`<<` heredoc / `< 文件`）——脚本
+// 正文来自 heredoc/管道或整个 stdin，规则匹配看不见脚本体。deny/ask 侧按
+// #341 同口径视同命中（宁可误拦）；脚本文件形态（python3 script.py）与
+// `-m 模块`（首个非旗操作数是模块名而非 `-`）不在此列。
+func isInterpreterStdinScript(seg string) bool {
+	name, idx, toks, ok := shellCoreName(seg)
+	if !ok {
+		return false
+	}
+	fam := interpreterFamily(name)
+	if fam == "" || fam == "awk" || fam == "sed" {
+		return false // awk/sed 的脚本必在参数面，另有 #370/#377/#378 守门
+	}
+	hasRedirect := false
+	sawOperand := false
+	for _, t := range toks[idx+1:] {
+		w := shellWordValue(strings.TrimSpace(seg[t.start:t.end]))
+		if w == "" {
+			continue
+		}
+		if strings.HasPrefix(w, "<") || strings.HasPrefix(w, ">") {
+			hasRedirect = true
+			continue
+		}
+		if w == "--" {
+			continue
+		}
+		if strings.HasPrefix(w, "-") && len(w) > 1 {
+			continue
+		}
+		if w == "-" && !sawOperand {
+			return true // 解释器从 stdin 读脚本
+		}
+		sawOperand = true
+	}
+	return !sawOperand && hasRedirect
+}
+
+// gitShellConfigKeys 经 shell 执行取值的 git 配置键（guardx#379）：core.editor /
+// core.pager / core.sshCommand 等配置值由 git 交给 sh -c 执行，值本身即命令行。
+var gitShellConfigKeys = setOf("core.editor", "core.pager", "core.sshcommand", "core.askpass", "core.fsmonitor", "sequence.editor")
+
+// gitShellEnvVars 经 shell 执行取值的 git 环境变量（guardx#379）：GIT_EDITOR /
+// GIT_SEQUENCE_EDITOR / GIT_PAGER 等编辑器与分页器值由 git 交给 sh -c 执行。
+var gitShellEnvVars = setOf("GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_SSH", "GIT_SSH_COMMAND",
+	"GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "GIT_PROXY_COMMAND")
+
+// isGitCommandDispatch 报告段是否为 git 以参数/环境携带 shell 命令的形态
+// （guardx#379）：外部命令别名（`git -c alias.X='!cmd'`，`!` 余部经 shell 一步
+// 执行）、`git -c core.editor=…` 与 `GIT_EDITOR=… git commit`（编辑器值经 sh
+// 执行）。载荷在段面之外，deny/ask 侧按不可核对视同命中（宁可误拦）；allow
+// 侧维持字面核对。
+func isGitCommandDispatch(seg string) bool {
+	name, idx, toks, ok := shellCoreName(seg)
+	if !ok {
+		return false
+	}
+	// 内核之前的环境赋值（含前缀链 env/sudo 里的 KEY=VAL）若命中 shell 执行类
+	// git 变量即不可核对。
+	for j := 0; j < idx; j++ {
+		t := seg[toks[j].start:toks[j].end]
+		if !strings.Contains(t, "=") || !isEnvAssign(t) {
+			continue
+		}
+		k, v, _ := strings.Cut(t, "=")
+		if gitShellEnvVars[k] && strings.TrimSpace(shellWordValue(v)) != "" {
+			return true
+		}
+	}
+	if name != "git" {
+		return false
+	}
+	argWord := func(k int) string {
+		return shellWordValue(strings.TrimSpace(seg[toks[k].start:toks[k].end]))
+	}
+	for j := idx + 1; j < len(toks); j++ {
+		w := argWord(j)
+		var kv string
+		switch {
+		case w == "-c":
+			if j+1 >= len(toks) {
+				continue
+			}
+			j++
+			kv = argWord(j)
+		case strings.HasPrefix(w, "-c") && len(w) > 2:
+			kv = w[2:]
+		default:
+			continue
+		}
+		key, val, ok := strings.Cut(kv, "=")
+		if !ok || strings.TrimSpace(val) == "" {
+			continue
+		}
+		lowerKey := strings.ToLower(strings.TrimSpace(key))
+		switch {
+		case strings.HasPrefix(lowerKey, "alias.") && strings.HasPrefix(strings.TrimSpace(val), "!"):
+			return true
+		case gitShellConfigKeys[lowerKey]:
+			return true
+		}
+	}
+	return false
+}
+
+// argCarrierKernels 以参数/子命令携带内层命令的内核（guardx#382 第三批）：
+// toybox（多调用二进制）、cmake -E（子命令）、gdb --args / lldb -o（调试器）、
+// capsh -- -c（能力壳）、script FILE cmd（伪终端包装）。这些形态的档案要么
+// 缺失、要么定位错位（FILE 操作数与内核不可字面区分），deny/ask 侧改按
+// 「后缀扫」兜底——见 matchCarriedCommand。
+var argCarrierKernels = setOf("toybox", "cmake", "gdb", "lldb", "capsh", "script")
+
+// carriedKernelName 定位段内「参数携带命令」内核（含穿透已知透传前缀链，
+// 且不把 script 这种自身既是前缀档案又是载体的名字提前剥掉——命中
+// argCarrierKernels 即返回）。返回内核名与 token 下标。
+func carriedKernelName(seg string, toks []segTok) (string, int, bool) {
+	i := 0
+	for i < len(toks) {
+		t := seg[toks[i].start:toks[i].end]
+		if strings.HasPrefix(t, "-") || !strings.Contains(t, "=") || !isEnvAssign(t) {
+			break
+		}
+		i++
+	}
+	for i < len(toks) {
+		name := dispatchName(seg[toks[i].start:toks[i].end])
+		if argCarrierKernels[name] {
+			return name, i, true
+		}
+		prof, start, ok := resolvePrefixProfile(seg, toks, i)
+		if !ok {
+			return "", 0, false
+		}
+		if prefixHasLookup(seg, toks, start, prof) {
+			return "", 0, false
+		}
+		next, ok := skipPrefixArgs(seg, toks, start, prof)
+		if !ok {
+			return "", 0, false
+		}
+		i = next
+	}
+	return "", 0, false
+}
+
+// matchCarriedCommand 报告段是否为「参数携带内层命令」载体（argCarrierKernels）
+// 且后续某个 token 起的后缀命中规则（guardx#382）：与 tools/bashguard 的
+// kernelScan 同纪律——清单收不齐是共识（dispatch.go 注释自认），deny/ask 侧
+// 对这类载体保守后扫，宁可不漏；allow 侧不走此路径（维持字面核对）。
+// lldb 的 -o/--one-line 值本身是 lldb 命令串（platform shell …），载荷在引号
+// 串内部拼不出后缀——该旗出现即按不可核对视同命中。
+func matchCarriedCommand(views []ruleView, seg string, pol Behavior) bool {
+	toks := lexSegTokens(seg)
+	if len(toks) == 0 {
+		return false
+	}
+	carrier, idx, ok := carriedKernelName(seg, toks)
+	if !ok {
+		return false
+	}
+	if carrier == "lldb" && lldbHasInlineCommand(seg, toks, idx+1) {
+		return true
+	}
+	for j := idx + 1; j < len(toks); j++ {
+		suffix := strings.TrimSpace(seg[toks[j].start:])
+		if suffix == "" {
+			continue
+		}
+		if matchSegmentCandidates(views, segmentCandidates(suffix, pol)) {
+			return true
+		}
+	}
+	return false
+}
+
+// lldbHasInlineCommand 报告 lldb 参数面是否带内联命令旗（-o/--one-line 及其
+// 长形态、-k/--one-line-on-crash）：值是 lldb 命令串，可含 platform shell。
+func lldbHasInlineCommand(seg string, toks []segTok, from int) bool {
+	for j := from; j < len(toks); j++ {
+		w := strings.ToLower(shellWordValue(strings.TrimSpace(seg[toks[j].start:toks[j].end])))
+		switch {
+		case w == "-o", w == "--one-line", w == "--one-line-on-cmd", w == "-k", w == "--one-line-on-crash":
+			return true
+		case strings.HasPrefix(w, "--one-line="), strings.HasPrefix(w, "--one-line-on-cmd="):
+			return true
+		}
 	}
 	return false
 }
