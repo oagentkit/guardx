@@ -1484,7 +1484,8 @@ func isBareShellCall(seg string) bool {
 // isInterpreterPipeStdin 报告段是否是可从管道 stdin 读脚本的解释器族裸调用
 // （guardx#390）：无脚本操作数的解释器调用（python3 / node / perl …）处在
 // 管道右段（| / |& 之后）时 stdin 即脚本体，脚本内容在段面不可见——与
-// python3 - 同口径按不可核对处理。awk/sed 的脚本必在参数面，不在此列；
+// python3 - 同口径按不可核对处理。awk/sed 的裸调用不在此列（awk 程序文本在参数面；
+// -f/--file 指向 stdin 的形态由 isInterpreterStdinScript 兜住，guardx#396）；
 // 带脚本文件/模块操作数（python3 script.py、python3 -m mod）不是 stdin 形态。
 func isInterpreterPipeStdin(seg string) bool {
 	name, idx, toks, ok := shellCoreName(seg)

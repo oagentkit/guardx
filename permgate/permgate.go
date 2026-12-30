@@ -1251,7 +1251,9 @@ func interpreterLongFlagHasPayload(fam, flag string) bool {
 // python3.11 / lua5.4 这类版本后缀归到同族）。未知内核返回 ""。
 //
 // 前七族来自 #370；#377 补齐 osascript/expect/sqlite3/psql/pwsh/Rscript/julia/
-// gnuplot，#378 补 sed。仍是白名单：词表外工具不守门。
+// gnuplot，#378 补 sed；#396 补 Tcl 族（tclsh/tcl/wish）、调试器族（gdb/lldb，
+// stdin 即命令流且带 shell 逃逸）、dc（! 执行 shell）以及 node 族的
+// js/deno/bun/tsx。仍是白名单：词表外工具不守门。
 func interpreterFamily(name string) string {
 	switch {
 	case name == "python" || name == "python2" || name == "python3" ||
@@ -1261,7 +1263,7 @@ func interpreterFamily(name string) string {
 		return "perl"
 	case name == "ruby":
 		return "ruby"
-	case name == "node" || name == "nodejs":
+	case name == "node" || name == "nodejs" || name == "js" || name == "deno" || name == "bun" || name == "tsx":
 		return "node"
 	case name == "php":
 		return "php"
@@ -1287,6 +1289,13 @@ func interpreterFamily(name string) string {
 		return "gnuplot"
 	case name == "sed" || name == "gsed":
 		return "sed"
+	case name == "tclsh" || name == "tcl" || name == "wish" ||
+		strings.HasPrefix(name, "tclsh") || strings.HasPrefix(name, "wish"):
+		return "tcl"
+	case name == "gdb" || name == "lldb":
+		return "debugger"
+	case name == "dc":
+		return "dc"
 	}
 	return ""
 }
@@ -1600,18 +1609,29 @@ func isInterpreterStdinScript(seg string) bool {
 		return false
 	}
 	fam := interpreterFamily(name)
-	if fam == "" || fam == "awk" || fam == "sed" {
-		return false // awk/sed 的脚本必在参数面，另有 #370/#377/#378 守门
+	if fam == "" {
+		return false
+	}
+	if fam == "awk" || fam == "sed" {
+		// #396：awk/sed 的脚本并非总在参数面——-f/--file 取值指向 stdin 时
+		// 脚本正文来自管道/重定向，与 python3 - 同口径按不可核对处理。
+		return awkSedStdinScript(seg, fam, toks[idx+1:])
 	}
 	hasRedirect := false
 	sawOperand := false
+	skipTarget := false
 	for _, t := range toks[idx+1:] {
 		w := shellWordValue(strings.TrimSpace(seg[t.start:t.end]))
+		if skipTarget {
+			skipTarget = false // 上一 token 是孤立重定向操作符，本 token 是目标
+			continue
+		}
 		if w == "" {
 			continue
 		}
-		if strings.HasPrefix(w, "<") || strings.HasPrefix(w, ">") {
+		if isRedirect, needsTarget := redirectTokenNeedsTarget(w); isRedirect {
 			hasRedirect = true
+			skipTarget = needsTarget
 			continue
 		}
 		if w == "--" {
@@ -1626,6 +1646,125 @@ func isInterpreterStdinScript(seg string) bool {
 		sawOperand = true
 	}
 	return !sawOperand && hasRedirect
+}
+
+// awkSedStdinScript 报告 awk / sed 段的 -f / --file 取值是否指向 stdin
+// （guardx#396）：`-f -`、`-f-`、`-f /dev/stdin`、`--file=/dev/stdin`、
+// `-sf /dev/stdin`、`-f /dev/fd/N` 时脚本正文来自管道/重定向，与 `python3 -`
+// 同口径按不可核对处理。支持选项簇（sed `-sf`）并跳过吃值旗（awk `-F/-v`、
+// sed `-e/-l`）。
+func awkSedStdinScript(seg, fam string, args []segTok) bool {
+	argWord := func(k int) string {
+		return shellWordValue(strings.TrimSpace(seg[args[k].start:args[k].end]))
+	}
+	for i := 0; i < len(args); i++ {
+		w := argWord(i)
+		if w == "" {
+			continue
+		}
+		if w == "--" {
+			return false
+		}
+		if !strings.HasPrefix(w, "-") || len(w) < 2 {
+			return false // 首个非旗操作数：程序文本/脚本/输入文件，其后无读脚本旗
+		}
+		if strings.HasPrefix(w, "--") {
+			flag, val, hasVal := strings.Cut(w, "=")
+			switch strings.ToLower(flag) {
+			case "--file":
+				if !hasVal {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = argWord(i)
+				}
+				if isStdinScriptFile(val) {
+					return true
+				}
+			case "--expression", "--line-length", "--field-separator", "--assign":
+				if !hasVal && i+1 < len(args) {
+					i++
+				}
+			}
+			continue
+		}
+		body := w[1:]
+		for k := 0; k < len(body); k++ {
+			c := body[k]
+			if c == 'f' {
+				val := body[k+1:]
+				if val == "" {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = argWord(i)
+				}
+				if isStdinScriptFile(val) {
+					return true
+				}
+				break // f 之后的本 token 余部/下一 token 已是其值
+			}
+			// 带值短旗：值吃掉本 token 余部或下一 token，不再逐字母扫描。
+			valueFlag := (fam == "awk" && (c == 'F' || c == 'v')) || (fam == "sed" && (c == 'e' || c == 'l'))
+			if valueFlag {
+				if k+1 >= len(body) && i+1 < len(args) {
+					i++
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+// isStdinScriptFile 报告脚本文件值是否指向 stdin（`-` / `/dev/stdin` / `/dev/fd/N`）。
+func isStdinScriptFile(v string) bool {
+	t := strings.TrimSpace(v)
+	if t == "-" || t == "/dev/stdin" {
+		return true
+	}
+	const fdPrefix = "/dev/fd/"
+	if !strings.HasPrefix(t, fdPrefix) {
+		return false
+	}
+	rest := t[len(fdPrefix):]
+	if rest == "" {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// redirectTokenNeedsTarget 报告 token 是否为重定向操作符形态，以及目标是否落在
+// 下一个 token（孤立操作符 `<` / `>>` / `<<` / `<<<` / `>&` 等）。紧贴目标的
+// 形态（`<file` / `2>&1` / `>/dev/null`）由本 token 自包含。重定向目标不是
+// 解释器的脚本操作数，不可计入 operand（guardx#396：tclsh < p.tcl）。
+func redirectTokenNeedsTarget(w string) (isRedirect, needsTarget bool) {
+	s := w
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	switch {
+	case i > 0 && i < len(s) && (s[i] == '<' || s[i] == '>'):
+		s = s[i:] // 跳过 fd 前缀（2> / 1>>）
+	case strings.HasPrefix(s, "&>"):
+		s = s[1:]
+	}
+	if s == "" || (s[0] != '<' && s[0] != '>') {
+		return false, false
+	}
+	j := 0
+	for j < len(s) && (s[j] == '<' || s[j] == '>' || s[j] == '|' || s[j] == '&') {
+		j++
+	}
+	return true, j == len(s)
 }
 
 // gitShellConfigKeys 经 shell 执行取值的 git 配置键（guardx#379/#390）：core.editor /
