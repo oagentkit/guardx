@@ -2,6 +2,60 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.12] — 2026-12-30
+
+### 修复(permgate)：补齐参数携带命令/解释器/函数/git 的 deny 硬禁失配缺口（#375-#382）
+
+一批 7 条 deny 硬禁失配（yolo 下免确认放行）修复，沿用包内既有 fail-closed
+口径（不可核对 → deny/ask 视同命中；allow 侧维持字面核对不放宽）：
+- guardx#375：shell 函数定义+调用同串（NAME() / function NAME）——faceMatch
+  deny/ask 侧新增 isShellFuncDef（定义体里的 rm "$@" 与调用实参互不可见）。
+- guardx#376：花括号词展开语义——braceSegmentVariants 增补完整词展开 argv
+  变体（rm {-rf,/tmp/x} → 一条 rm -rf /tmp/x），保留 #369 逐词保守超集。
+- guardx#377：解释器词表补齐 osascript/expect/sqlite3/psql/pwsh/Rscript/
+  julia/gnuplot（内联代码旗 + sqlite3 .shell/.system dot-command），并在
+  注释明示词表白名单边界；pwsh -Command/-EncodedCommand 精确匹配。
+- guardx#378：GNU sed e 命令 / s///e 旗标——sedSelfDispatch +
+  sedScriptRunsCommands 词法扫描（跳过地址/定界文本，不误伤普通 sed）。
+- guardx#379：git -c alias.X='!cmd' / core.editor 等 shell 执行配置键 /
+  GIT_EDITOR 等环境变量——isGitCommandDispatch。
+- guardx#380：解释器 stdin 脚本（python3 - / python3 <<EOF / 管道喂入）——
+  isInterpreterStdinScript 并入不可核对面；脚本文件与 -m 模块维持 allow。
+- guardx#382：bash --norc -c（cFlagCluster 长选项只认显式登记旗）；toybox /
+  cmake -E / gdb --args / lldb -o / capsh -- -c / script FILE cmd——
+  matchCarriedCommand 载体后缀扫（与 bashguard kernelScan 同纪律，deny/ask
+  侧）。
+回归用例先红后绿（旧实现 FAIL）：permgate/issue375_test.go … issue382_test.go。
+Refs #375 #376 #377 #378 #379 #380 #382
+
+### 修复(invoke)：执行体 panic 收编保留 error 型 panic 的哨兵身份
+
+runHandler 的 recover 此前把 recovered 值只写进文案（errors.Wrap(ErrPanic, …)），
+panic(error) 的哨兵在 Chain.Do 出口 errors.Is 判 false；同文件 runStage/Do 已用
+Cause 保身份，这一处漏同步（mcpkit#243 / toolgate#225 同款）。
+现在 panic 值是 error 时用 errors.Join(ErrPanic, e) 把原始哨兵与 ErrPanic 同挂
+一条链——出口 errors.Is(err, ErrPanic) 与 errors.Is(err, 哨兵) 同时成立；非 error
+值没有身份可保，维持只挂 ErrPanic。
+测试先红后绿：新增 invoke/issue381_test.go（旧实现 FAIL：哨兵 errors.Is=false）。
+Refs #381
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.7
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.6` | `v0.55.7` |
+| `github.com/oekit/pkg` | `v0.94.0` | `v0.94.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.34.11] — 2026-12-30
 
 ### 修复(permgate)：解释器内联代码自派发并入 deny/ask fail-closed
