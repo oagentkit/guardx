@@ -1628,9 +1628,102 @@ func isInterpreterStdinScript(seg string) bool {
 	return !sawOperand && hasRedirect
 }
 
-// gitShellConfigKeys 经 shell 执行取值的 git 配置键（guardx#379）：core.editor /
-// core.pager / core.sshCommand 等配置值由 git 交给 sh -c 执行，值本身即命令行。
-var gitShellConfigKeys = setOf("core.editor", "core.pager", "core.sshcommand", "core.askpass", "core.fsmonitor", "sequence.editor")
+// gitShellConfigKeys 经 shell 执行取值的 git 配置键（guardx#379/#390）：core.editor /
+// core.pager / core.sshCommand 等配置值由 git 交给 sh -c 执行，值本身即命令行；
+// #390 补 diff.external（与 GIT_EXTERNAL_DIFF 对称）与 credential.helper。
+var gitShellConfigKeys = setOf("core.editor", "core.pager", "core.sshcommand", "core.askpass", "core.fsmonitor",
+	"sequence.editor", "diff.external", "credential.helper")
+
+// gitShellConfigKeyPatterns 经 shell 执行取值的 git 配置键**通配族**（guardx#390）：
+// diff.<t>.textconv / diff.<t>.command（外部 diff 驱动，git 经 shell 执行）；
+// filter.<t>.clean|smudge|process（过滤器，经 shell 执行）；
+// difftool.<t>.cmd / mergetool.<t>.cmd（工具命令）；credential.<url>.helper。
+var gitShellConfigKeyPatterns = []struct{ prefix, suffix string }{
+	{"diff.", ".textconv"},
+	{"diff.", ".command"},
+	{"filter.", ".clean"},
+	{"filter.", ".smudge"},
+	{"filter.", ".process"},
+	{"difftool.", ".cmd"},
+	{"mergetool.", ".cmd"},
+	{"credential.", ".helper"},
+}
+
+// isGitShellConfigKey 判小写配置键是否属于「值经 shell 执行」的 git 配置键族
+// （精确键 + 通配族，guardx#390）。
+func isGitShellConfigKey(lowerKey string) bool {
+	if gitShellConfigKeys[lowerKey] {
+		return true
+	}
+	for _, p := range gitShellConfigKeyPatterns {
+		if strings.HasPrefix(lowerKey, p.prefix) && strings.HasSuffix(lowerKey, p.suffix) &&
+			len(lowerKey) > len(p.prefix)+len(p.suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitConfigEntryShellExec 判 git 配置项 key=val（键已小写）是否为经 shell
+// 执行命令的形态：外部命令别名（alias.* 且值以 ! 开头，! 余部经 shell 执行）
+// 或 shell 执行键族（isGitShellConfigKey）。
+func gitConfigEntryShellExec(lowerKey, val string) bool {
+	if strings.HasPrefix(lowerKey, "alias.") && strings.HasPrefix(strings.TrimSpace(val), "!") {
+		return true
+	}
+	return isGitShellConfigKey(lowerKey)
+}
+
+// splitGitConfigParams 拆 GIT_CONFIG_PARAMETERS 的 'key=value' 列表（git 私有
+// 格式：空格分隔、单引号包裹项、反斜杠转义），返回去引号后的逐项文本。
+func splitGitConfigParams(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle := false
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+				continue
+			}
+			cur.WriteByte(c)
+		case c == '\'':
+			inSingle = true
+		case c == ' ' || c == '\t' || c == '\n':
+			flush()
+		case c == '\\' && i+1 < len(s):
+			i++
+			cur.WriteByte(s[i])
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	flush()
+	return out
+}
+
+// gitConfigParamsCommand 判 GIT_CONFIG_PARAMETERS 值（已去外层引号）是否携带
+// 经 shell 执行的配置项（alias.*=! / shell 执行键族）。
+func gitConfigParamsCommand(raw string) bool {
+	for _, entry := range splitGitConfigParams(raw) {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if gitConfigEntryShellExec(strings.ToLower(strings.TrimSpace(key)), strings.TrimSpace(val)) {
+			return true
+		}
+	}
+	return false
+}
 
 // gitShellEnvVars 经 shell 执行取值的 git 环境变量（guardx#379）：GIT_EDITOR /
 // GIT_SEQUENCE_EDITOR / GIT_PAGER 等编辑器与分页器值由 git 交给 sh -c 执行。
@@ -1657,6 +1750,14 @@ func isGitCommandDispatch(seg string) bool {
 		k, v, _ := strings.Cut(t, "=")
 		if gitShellEnvVars[k] && strings.TrimSpace(shellWordValue(v)) != "" {
 			return true
+		}
+		// GIT_CONFIG_PARAMETERS 是 git 私有的 'key=value' 列表格式（guardx#390）：
+		// 载荷落在键中段（'core.sshCommand=rm …'），值匹配看不到——解析列表后复用
+		// 同一套 shell 执行键族判定（'user.name=x' 这类普通配置不触发）。
+		if k == "GIT_CONFIG_PARAMETERS" {
+			if pv := strings.TrimSpace(shellWordValue(v)); pv != "" && gitConfigParamsCommand(pv) {
+				return true
+			}
 		}
 	}
 	if name != "git" {
@@ -1685,10 +1786,7 @@ func isGitCommandDispatch(seg string) bool {
 			continue
 		}
 		lowerKey := strings.ToLower(strings.TrimSpace(key))
-		switch {
-		case strings.HasPrefix(lowerKey, "alias.") && strings.HasPrefix(strings.TrimSpace(val), "!"):
-			return true
-		case gitShellConfigKeys[lowerKey]:
+		if gitConfigEntryShellExec(lowerKey, val) {
 			return true
 		}
 	}
@@ -1742,6 +1840,29 @@ func envAssignmentsCommandHit(views []ruleView, seg string, pol Behavior) bool {
 // 引号反引号）后取后缀，逐候选核对规则（与 matchCarriedCommand 的后缀扫同
 // 纪律）。'|rm -rf /tmp/x %s' 的 rm 起点由此可见。
 func matchValueCommand(views []ruleView, val string, pol Behavior) bool {
+	// 先按 shell 控制符切分值（guardx#390）：控制符两侧无需空白，
+	// cat;rm -rf /tmp/x 的边界符落在 token 中段，只在 token 起点剥边界符会漏。
+	// 切段沿用顶层同一套 splitDispatchParts 词法，再逐段做起点剥边界符 + 后缀扫。
+	segs := make([]string, 0, 4)
+	for _, p := range splitDispatchParts(val) {
+		if s := strings.TrimSpace(p.seg); s != "" {
+			segs = append(segs, s)
+		}
+	}
+	if len(segs) == 0 {
+		segs = []string{val}
+	}
+	for _, seg := range segs {
+		if matchValueSegmentCommand(views, seg, pol) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchValueSegmentCommand 单段值文本核对：按词法 token 切分，每个 token 起点
+// 剥去前导 shell 边界符后取后缀，逐候选核对规则。
+func matchValueSegmentCommand(views []ruleView, val string, pol Behavior) bool {
 	for _, tok := range lexSegTokens(val) {
 		start := tok.start
 		for start < tok.end && isValueBoundaryByte(val[start]) {

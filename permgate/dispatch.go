@@ -103,6 +103,12 @@ func unwrapDispatchDepth(cmd string, depth int) []string {
 					out = append(out, unwrapDispatchDepth(script, depth+1)...)
 				}
 			}
+			// 管道右段的解释器族裸调用（guardx#390）：cat x | python3——脚本体
+			// 来自管道 stdin，在段面不可见；追加等价的「python3 -」段（多并段
+			// 只收紧不放松），由 deny/ask 侧的 isInterpreterStdinScript 兜住。
+			if p.pipeIn && isInterpreterPipeStdin(p.seg) {
+				out = append(out, p.seg+" -")
+			}
 			if inner, ok := unwrapDispatchOne(p.seg, depth); ok {
 				out = append(out, unwrapDispatchDepth(inner, depth+1)...)
 			}
@@ -1473,6 +1479,36 @@ func isBareShellCall(seg string) bool {
 	}
 	_, hasC := unwrapShellC(seg, toks, i+1)
 	return !hasC
+}
+
+// isInterpreterPipeStdin 报告段是否是可从管道 stdin 读脚本的解释器族裸调用
+// （guardx#390）：无脚本操作数的解释器调用（python3 / node / perl …）处在
+// 管道右段（| / |& 之后）时 stdin 即脚本体，脚本内容在段面不可见——与
+// python3 - 同口径按不可核对处理。awk/sed 的脚本必在参数面，不在此列；
+// 带脚本文件/模块操作数（python3 script.py、python3 -m mod）不是 stdin 形态。
+func isInterpreterPipeStdin(seg string) bool {
+	name, idx, toks, ok := shellCoreName(seg)
+	if !ok {
+		return false
+	}
+	fam := interpreterFamily(name)
+	if fam == "" || fam == "awk" || fam == "sed" {
+		return false
+	}
+	for _, t := range toks[idx+1:] {
+		w := shellWordValue(strings.TrimSpace(seg[t.start:t.end]))
+		if w == "" || w == "--" {
+			continue
+		}
+		if strings.HasPrefix(w, "-") && len(w) > 1 {
+			continue // 旗标（-c/-e 内联代码另由 isInterpreterSelfDispatch 兜住）
+		}
+		if w == "-" {
+			return false // 已带 -- 操作数，isInterpreterStdinScript 本身已命中
+		}
+		return false // 有脚本/模块操作数，不是 stdin 读脚本
+	}
+	return true
 }
 
 // isUnverifiableBareShell 报告段是否为不可核对面（guardx#341）：非 -c 的裸
