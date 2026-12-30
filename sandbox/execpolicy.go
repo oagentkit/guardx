@@ -85,8 +85,8 @@ type ExecPolicy struct {
 	// 不限定具体 digest。
 	ImageDigestAllow []string
 	// MountSourceAllow 允许的宿主挂载源白名单（精确匹配，filepath.Clean 后
-	// 比较）。空 = 不允许任何挂载。控制面 socket 即使出现在白名单里也拒绝
-	// （见 controlSockets）。
+	// 比较）。空 = 不允许任何挂载。控制面 socket 及其祖先目录即使出现在
+	// 白名单里也拒绝（见 controlSockets）。
 	MountSourceAllow []string
 	// MountTargetAllow 允许的容器内挂载目标白名单（前缀匹配，path.Clean 后
 	// 比较）。空 = 不限制目标（暴露面由源白名单主导）。
@@ -198,6 +198,10 @@ func (p ExecPolicy) judgeMounts(mounts []Mount) error {
 		}
 		if isControlSocket(src) {
 			return errors.Wrap(ErrMountSourceNotAllowed, "sandbox: 控制面 socket 一律拒绝（白名单不能放行）",
+				"source", src)
+		}
+		if isControlSocketAncestor(src) {
+			return errors.Wrap(ErrMountSourceNotAllowed, "sandbox: 挂载源其下含控制面 socket，一律拒绝（白名单不能放行）",
 				"source", src)
 		}
 		if !sourceAllowed(src, p.MountSourceAllow) {
@@ -328,10 +332,32 @@ func foldSlash(p string) string {
 
 // isControlSocket 判路径是否落在控制面 socket 上（或其变体，如 .raw 后缀）。
 // 两侧（判定入参与清单字面量）都过 foldSlash 归一后再比较（#198）。
+// 比较大小写不敏感（#389）：Windows 命名管道查找不区分大小写，
+// \.pipeDocker_Engine 打开的就是 \.pipedocker_engine——按字节比较会放行
+// 同一管道的大小写变体；对 unix 路径大小写折叠只会多拒，方向安全。
 func isControlSocket(p string) bool {
-	norm := foldSlash(p)
+	norm := strings.ToLower(foldSlash(p))
 	for _, sock := range controlSockets {
-		if norm == foldSlash(sock) || strings.HasPrefix(norm, foldSlash(sock)) {
+		s := strings.ToLower(foldSlash(sock))
+		if norm == s || strings.HasPrefix(norm, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// isControlSocketAncestor 判 p 是否是某条控制面 socket 的祖先目录（#389）。
+// 挂上 /run、/var/run 这类祖先目录会连带把其下的 docker.sock /
+// containerd.sock 交出去，后果与直接挂 socket 相同——祖先目录同样硬拒绝。
+// 需要挂子目录的宿主把白名单写到子目录粒度（如 /run/user/1000）。
+func isControlSocketAncestor(p string) bool {
+	dir := strings.ToLower(foldSlash(p))
+	if dir == "" || dir == "." || dir == "/" {
+		return false
+	}
+	prefix := dir + "/"
+	for _, sock := range controlSockets {
+		if strings.HasPrefix(strings.ToLower(foldSlash(sock)), prefix) {
 			return true
 		}
 	}
