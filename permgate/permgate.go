@@ -1782,6 +1782,9 @@ var gitShellConfigKeys = setOf("core.editor", "core.pager", "core.sshcommand", "
 // diff.<t>.textconv / diff.<t>.command（外部 diff 驱动，git 经 shell 执行）；
 // filter.<t>.clean|smudge|process（过滤器，经 shell 执行）；
 // difftool.<t>.cmd / mergetool.<t>.cmd（工具命令）；credential.<url>.helper。
+// #398 补四族：merge.<d>.driver（合并驱动）、browser.<t>.cmd / man.<t>.cmd
+// （browser.<t>.cmd / man.<t>.cmd 自定义命令）、pager.<cmd>（分页器，无固定
+// 后缀——前缀 + 非空段名单边形态）。
 var gitShellConfigKeyPatterns = []struct{ prefix, suffix string }{
 	{"diff.", ".textconv"},
 	{"diff.", ".command"},
@@ -1791,6 +1794,10 @@ var gitShellConfigKeyPatterns = []struct{ prefix, suffix string }{
 	{"difftool.", ".cmd"},
 	{"mergetool.", ".cmd"},
 	{"credential.", ".helper"},
+	{"merge.", ".driver"},
+	{"browser.", ".cmd"},
+	{"man.", ".cmd"},
+	{"pager.", ""},
 }
 
 // isGitShellConfigKey 判小写配置键是否属于「值经 shell 执行」的 git 配置键族
@@ -1885,13 +1892,16 @@ func isGitCommandDispatch(seg string) bool {
 		return false
 	}
 	// 内核之前的环境赋值（含前缀链 env/sudo 里的 KEY=VAL）若命中 shell 执行类
-	// git 变量即不可核对。
+	// git 变量即不可核对。#398：同时收集前缀环境赋值表，供 --config-env 解析
+	// 引用变量的取值（alias.* 要看值是否以 ! 开头）。
+	prefixEnv := make(map[string]string, idx)
 	for j := 0; j < idx; j++ {
 		t := seg[toks[j].start:toks[j].end]
 		if !strings.Contains(t, "=") || !isEnvAssign(t) {
 			continue
 		}
 		k, v, _ := strings.Cut(t, "=")
+		prefixEnv[k] = strings.TrimSpace(shellWordValue(v))
 		if gitShellEnvVars[k] && strings.TrimSpace(shellWordValue(v)) != "" {
 			return true
 		}
@@ -1912,6 +1922,22 @@ func isGitCommandDispatch(seg string) bool {
 	}
 	for j := idx + 1; j < len(toks); j++ {
 		w := argWord(j)
+		// #398：--config-env=<key>=<envvar> 的 key 走同一键族判定（与 -c 同口径）。
+		switch {
+		case w == "--config-env":
+			if j+1 < len(toks) {
+				j++
+				if gitConfigEnvCarrier(prefixEnv, argWord(j)) {
+					return true
+				}
+			}
+			continue
+		case strings.HasPrefix(w, "--config-env="):
+			if gitConfigEnvCarrier(prefixEnv, strings.TrimPrefix(w, "--config-env=")) {
+				return true
+			}
+			continue
+		}
 		var kv string
 		switch {
 		case w == "-c":
@@ -1937,6 +1963,33 @@ func isGitCommandDispatch(seg string) bool {
 	// #397：git config 定义面（git config <key> <value> 写配置，值与 -c 同口径
 	// 经 shell 执行）——tools#347 已把同一份文本当载荷，permgate 对齐。
 	return gitConfigDefinitionCarrier(argWord, toks, idx+1)
+}
+
+// gitConfigEnvCarrier 判 --config-env=<key>=<envvar> 是否把 shell 执行键族绑定到
+// 环境变量（guardx#398）：键走同一键族判定（isGitShellConfigKey 即命中）；
+// alias.* 看不看得到变量取值——取值以 ! 开头即命中，引用变量在段内取不到即
+// 不可核对（fail-closed 视同命中）。
+func gitConfigEnvCarrier(prefixEnv map[string]string, kv string) bool {
+	key, envName, ok := strings.Cut(kv, "=")
+	if !ok {
+		return false
+	}
+	lowerKey := strings.ToLower(strings.TrimSpace(key))
+	envName = strings.TrimSpace(envName)
+	if lowerKey == "" || envName == "" {
+		return false
+	}
+	if isGitShellConfigKey(lowerKey) {
+		return true
+	}
+	if strings.HasPrefix(lowerKey, "alias.") {
+		val, found := prefixEnv[envName]
+		if !found {
+			return true
+		}
+		return strings.HasPrefix(strings.TrimSpace(val), "!")
+	}
+	return false
 }
 
 // gitGlobalValueFlags git 子命令之前的全局带值长旗（guardx#397）：--opt=value
@@ -2172,19 +2225,90 @@ func envAssignmentKeyValue(tok string) (string, string, bool) {
 //     less …、LESSCLOSE=… 一次收口）。值匹配宁可误拦（值里带命令文本本身
 //     即命令承载面）；不含规则命令文本的值（PAGER=cat）不触发。
 func envAssignmentsCommandHit(views []ruleView, seg string, pol Behavior) bool {
-	_, idx, toks, ok := shellCoreName(seg)
-	if !ok {
-		return false
-	}
-	for j := 0; j < idx; j++ {
-		key, val, ok := envAssignmentKeyValue(seg[toks[j].start:toks[j].end])
+	assignmentHit := func(tok string) bool {
+		key, val, ok := envAssignmentKeyValue(tok)
 		if !ok || val == "" {
-			continue
+			return false
 		}
 		if shellScriptEnvVars[key] {
 			return true
 		}
-		if matchValueCommand(views, val, pol) {
+		// #398：值经 shell 执行的载体键，值含展开语法（$ / 反引号 / {a,b}）即
+		// 不可核对——展开后的命令词在值文本里不是字面 token，字面对照看不见它。
+		if envValueShellExecKey(key) && hasShellExpansion(val) {
+			return true
+		}
+		return matchValueCommand(views, val, pol)
+	}
+	name, idx, toks, ok := shellCoreName(seg)
+	if !ok {
+		// #398：纯赋值段（export PAGER 之后的独立 PAGER='…' / set -a 后的赋值段）
+		// 段内没有内核可定位不等于值无害——全部 token 都是 KEY=VAL 时逐个核对值。
+		all := lexSegTokens(seg)
+		if len(all) == 0 {
+			return false
+		}
+		for _, t := range all {
+			if !isEnvAssign(seg[t.start:t.end]) {
+				return false
+			}
+		}
+		for _, t := range all {
+			if assignmentHit(seg[t.start:t.end]) {
+				return true
+			}
+		}
+		return false
+	}
+	for j := 0; j < idx; j++ {
+		if assignmentHit(seg[toks[j].start:toks[j].end]) {
+			return true
+		}
+	}
+	// #398：export / declare / typeset / readonly 之后的 KEY=VAL 是同一份环境赋值
+	// （带 -x / -g 或无旗），纳入扫描面——它们自身是内核，赋值落在内核之后。
+	switch name {
+	case "export", "declare", "typeset", "readonly":
+		for j := idx + 1; j < len(toks); j++ {
+			t := seg[toks[j].start:toks[j].end]
+			if strings.HasPrefix(t, "-") || t == "--" {
+				continue
+			}
+			if assignmentHit(t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// envValueShellExecKeys 值会被后续 sh -c 执行的环境载体键（guardx#398）：值文本
+// 不是 shell 词法，但传出去后由另一个 shell 展开执行（PAGER/EDITOR/… 与
+// GIT_* 系列）。值含展开语法即不可核对。
+var envValueShellExecKeys = setOf("PAGER", "MANPAGER", "EDITOR", "VISUAL", "LESSOPEN", "LESSCLOSE")
+
+// envValueShellExecKey 报告环境变量键是否为值经 shell 执行的载体键。
+func envValueShellExecKey(key string) bool {
+	return envValueShellExecKeys[key] || gitShellEnvVars[key] || strings.HasPrefix(key, "GIT_")
+}
+
+// hasShellExpansion 报告去引号后的值是否含 shell 展开语法（guardx#398）：
+// $ / 反引号（命令替换与参数展开）或 {a,b} / {a..b} 花括号展开——展开是
+// 图灵完备的，展开后的命令词在值文本里不是字面 token，清单收不齐故按不可核对。
+func hasShellExpansion(val string) bool {
+	if strings.ContainsAny(val, "$\x60") {
+		return true
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] != '{' {
+			continue
+		}
+		closeIdx := strings.IndexByte(val[i+1:], '}')
+		if closeIdx < 0 {
+			continue
+		}
+		inner := val[i+1 : i+1+closeIdx]
+		if strings.Contains(inner, ",") || strings.Contains(inner, "..") {
 			return true
 		}
 	}
