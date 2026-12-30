@@ -3,6 +3,7 @@ package invoke
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"reflect"
 	"time"
 
@@ -470,11 +471,19 @@ func runStage(ctx context.Context, s Stage, call Call) (name string, v Verdict, 
 }
 
 // runHandler 跑执行体，把 panic 转成错误（理由同 runStage）。
+//
+// 收编口径对齐 runStage/Do（guardx#381）：recovered 值是 error 时其身份不得被
+// 文案拍平——原始哨兵与 ErrPanic 同挂一条链（errors.Join），出口 errors.Is
+// 对两者都判真；非 error 值（字符串等）没有身份可保，仍只挂 ErrPanic。
 func runHandler(ctx context.Context, h Handler, call Call) (res Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			res = Result{}
-			err = errors.Wrap(ErrPanic, "执行体 panic："+panicReason(r))
+			cause := ErrPanic
+			if e, ok := r.(error); ok {
+				cause = stderrors.Join(ErrPanic, e)
+			}
+			err = errors.Wrap(cause, "执行体 panic："+panicReason(r))
 		}
 	}()
 	return h(ctx, call)
