@@ -42,18 +42,35 @@ var (
 // 挂上它们不是「多暴露一个目录」，是把宿主的容器控制面交出去——作业可以在
 // 里面创建任意特权容器，于是 network=none、只读 rootfs、cap_drop 全部失效。
 // 这类路径的放行不该是配置自由度，故写死在判据里（白名单只能收紧，不能放宽）。
+//
+// #399：unix 条目统一按 /run 拼写登记；systemd 系统上 /var/run 是 /run 的
+// 符号链接，两种拼写打开同一个 socket——判定前经 normalizeControlPath 把
+// 前导 /var/run 归一成 /run，一处覆盖两种写法（祖先目录判定随之同口径）。
+// rootless 路径（/run/user/<uid>/…）带数字段，另由 basename 文件名族
+// （controlSocketBasenames）兜底。
 var controlSockets = []string{
-	"/var/run/docker.sock",
 	"/run/docker.sock",
 	"/run/containerd/containerd.sock",
-	"/var/run/crio/crio.sock",
-	"/var/run/podman/podman.sock",
-	"/var/run/containerd/containerd.sock",
+	"/run/crio/crio.sock",
+	"/run/podman/podman.sock",
+	"/run/k3s/containerd/containerd.sock",
+	"/run/cri-dockerd.sock",
 	// Windows 控制面（#198）：Docker Desktop/引擎命名管道族——宿主容器控制面
 	// 的 Windows 形态，与 unix socket 同等「挂上即交出控制面」的等级。
 	`\\.\pipe\docker_engine`,
 	`\\.\pipe\dockerDesktopLinuxEngine`,
 	`\\.\pipe\dockerDesktopWindowsEngine`,
+}
+
+// controlSocketBasenames 控制面 socket 的文件名族兜底（#399）：清单每补一轮
+// 都会漏下一轮（rootless / 发行版特化路径带 uid、目录前缀不定），basename
+// 命中族名即按控制面拒绝（含 `.raw` 这类点后缀变体）。方向是只收紧不放宽。
+var controlSocketBasenames = []string{
+	"docker.sock",
+	"containerd.sock",
+	"crio.sock",
+	"podman.sock",
+	"cri-dockerd.sock",
 }
 
 // ExecPolicy 容器执行的硬约束面：**值类型 + 纯判据**，不执行容器。
@@ -330,16 +347,38 @@ func foldSlash(p string) string {
 	return strings.ReplaceAll(filepath.ToSlash(filepath.Clean(p)), `\`, `/`)
 }
 
+// normalizeControlPath 控制面判定的路径归一（#399）：foldSlash（#198）把小写
+// 与分隔符形态拉平后，再把前导 /var/run 归一成 /run——systemd 系统上 /var/run
+// 是 /run 的符号链接，两种拼写打开同一个 socket，按字面比较会被管理员按本机
+// 实际路径写的白名单穿透。
+func normalizeControlPath(p string) string {
+	norm := strings.ToLower(foldSlash(p))
+	switch {
+	case norm == "/var/run":
+		return "/run"
+	case strings.HasPrefix(norm, "/var/run/"):
+		return "/run/" + strings.TrimPrefix(norm, "/var/run/")
+	}
+	return norm
+}
+
 // isControlSocket 判路径是否落在控制面 socket 上（或其变体，如 .raw 后缀）。
-// 两侧（判定入参与清单字面量）都过 foldSlash 归一后再比较（#198）。
+// 两侧（判定入参与清单字面量）都过 normalizeControlPath 归一后再比较（#198/#399）。
 // 比较大小写不敏感（#389）：Windows 命名管道查找不区分大小写，
 // \.pipeDocker_Engine 打开的就是 \.pipedocker_engine——按字节比较会放行
 // 同一管道的大小写变体；对 unix 路径大小写折叠只会多拒，方向安全。
+// 清单未覆盖的路径（rootless / 发行版特化）按 basename 文件名族兜底（#399）。
 func isControlSocket(p string) bool {
-	norm := strings.ToLower(foldSlash(p))
+	norm := normalizeControlPath(p)
 	for _, sock := range controlSockets {
-		s := strings.ToLower(foldSlash(sock))
+		s := normalizeControlPath(sock)
 		if norm == s || strings.HasPrefix(norm, s) {
+			return true
+		}
+	}
+	base := path.Base(norm)
+	for _, name := range controlSocketBasenames {
+		if base == name || strings.HasPrefix(base, name+".") {
 			return true
 		}
 	}
@@ -349,19 +388,59 @@ func isControlSocket(p string) bool {
 // isControlSocketAncestor 判 p 是否是某条控制面 socket 的祖先目录（#389）。
 // 挂上 /run、/var/run 这类祖先目录会连带把其下的 docker.sock /
 // containerd.sock 交出去，后果与直接挂 socket 相同——祖先目录同样硬拒绝。
-// 需要挂子目录的宿主把白名单写到子目录粒度（如 /run/user/1000）。
+// #399：rootless socket（/run/user/<uid>/podman/podman.sock、
+// /run/user/<uid>/docker.sock）的祖先目录一并硬拒绝（/run/user/<uid> 不再是
+// 可放行的子目录粒度）。需要挂子目录的宿主把白名单写到不含控制面 socket 的
+// 子目录粒度（如 /run/user/1000/bus）。
 func isControlSocketAncestor(p string) bool {
-	dir := strings.ToLower(foldSlash(p))
+	dir := normalizeControlPath(p)
 	if dir == "" || dir == "." || dir == "/" {
 		return false
 	}
 	prefix := dir + "/"
 	for _, sock := range controlSockets {
-		if strings.HasPrefix(strings.ToLower(foldSlash(sock)), prefix) {
+		if strings.HasPrefix(normalizeControlPath(sock), prefix) {
 			return true
 		}
 	}
-	return false
+	return isRootlessControlSocketAncestor(dir)
+}
+
+// isRootlessControlSocketAncestor 报告归一后的目录是否落在 rootless 控制面
+// socket 的祖先路径上（#399）：/run/user、/run/user/<uid> 与
+// /run/user/<uid>/podman 之下分别是 <uid>/docker.sock 与
+// <uid>/podman/podman.sock（uid 段为数字通配）。
+func isRootlessControlSocketAncestor(dir string) bool {
+	if !strings.HasPrefix(dir, "/") {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(dir, "/"), "/")
+	if len(parts) < 2 || parts[0] != "run" || parts[1] != "user" {
+		return false
+	}
+	if len(parts) == 2 {
+		return true
+	}
+	if !isControlSocketDigits(parts[2]) {
+		return false
+	}
+	if len(parts) == 3 {
+		return true
+	}
+	return len(parts) == 4 && parts[3] == "podman"
+}
+
+// isControlSocketDigits 报告 s 是否为非空纯数字（rootless socket 的 uid 段）。
+func isControlSocketDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // sourceAllowed 挂载源精确匹配白名单（Clean 后比较）。
