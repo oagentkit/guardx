@@ -40,6 +40,18 @@ Refs #397
 回归：permgate/issue396_test.go（旧实现 24 条载体判 allow → 新实现全 deny）。
 Refs #396
 
+### 修复(sandbox)：控制面 socket 补齐 /run 拼写、rootless 与文件名族兜底
+
+#399：#393 之后控制面 socket 清单仍漏三类——
+- /var/run 与 /run 两种拼写（crio/podman 只登记 /var/run）：判定前把前导
+  /var/run 归一成 /run，一处覆盖两种写法；
+- rootless socket（/run/user/<uid>/podman/podman.sock、/run/user/<uid>/docker.sock）
+  与 k3s / cri-dockerd 缺项：清单补项并加 basename 文件名族兜底；
+- 祖先目录判定随之覆盖 /run/podman、/run/user/<uid>、/run/k3s。
+回归：sandbox/issue399_test.go（旧实现 FAIL → 新实现 PASS）；
+issue389_test.go 的正例 /run/user/1000 改为 /run/user/1000/bus。
+Refs #399
+
 ## [v0.34.14] — 2026-12-30
 
 ### 修复(permgate)：补齐 #390 残余四类载体——值匹配按控制符切段、GIT_CONFIG_PARAMETERS、git -c 驱动键族、管道 stdin 解释器
