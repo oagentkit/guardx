@@ -51,7 +51,9 @@ func TestIssue389ControlSocketAncestorDir(t *testing.T) {
 		}
 	}
 	// 正例：不含控制面 socket 的子目录粒度条目仍按白名单放行。
-	for _, allowEntry := range []string{"/run/user/1000", "/run/myapp", "/var/run/myapp"} {
+	// （#399 起 /run/user/1000 是 rootless 控制面 socket 的祖先目录，已改判硬拒；
+	// 改用其下不含 socket 的 /run/user/1000/bus。）
+	for _, allowEntry := range []string{"/run/user/1000/bus", "/run/myapp", "/var/run/myapp"} {
 		policy := ExecPolicy{MountSourceAllow: []string{allowEntry}}
 		spec := Spec{
 			Image:  issue389Image,
