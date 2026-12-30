@@ -2,6 +2,34 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.34.14] — 2026-12-30
+
+### 修复(permgate)：补齐 #390 残余四类载体——值匹配按控制符切段、GIT_CONFIG_PARAMETERS、git -c 驱动键族、管道 stdin 解释器
+
+#390：
+- matchValueCommand 先按 shell 控制符（splitDispatchParts 词法）切分值再逐段做
+  起点剥边界符 + 后缀扫：PAGER='cat;rm -rf /tmp/x' man ls 等边界符在 token
+  中段的值不再漏判。
+- isGitCommandDispatch：解析 GIT_CONFIG_PARAMETERS 的 'key=value' 列表并复用
+  shell 执行键族判定（alias.*=! / core.* 等）；git -c 键族补 diff.external、
+  credential.helper 及通配族 diff.*.textconv|command、filter.*.clean|smudge|process、
+  difftool.*.cmd、mergetool.*.cmd、credential.*.helper。
+- 管道右段的解释器族裸调用（cat x | python3 / | node）追加等价「python3 -」
+  段，由 deny/ask 侧 isInterpreterStdinScript 按不可核对兜住（多并段只收紧）。
+- 回归钉：permgate/issue390_test.go（旧实现 18/19 判 allow，新实现全部 deny；
+  负对照维持 allow）。
+
+### 修复(sandbox)：控制面 socket 硬拒绝补漏——命名管道大小写折叠 + 祖先目录拒绝
+
+#389：
+- isControlSocket 比较前对两侧做大小写折叠：Windows 命名管道查找不区分
+  大小写，\.pipeDocker_Engine 与 \.pipedocker_engine 是同一条管道，
+  按字节比较会放行白名单里的大小写变体；unix 路径多拒方向安全。
+- 新增 isControlSocketAncestor：挂载源是任一控制面 socket 的祖先目录
+  （/run、/var/run 等，含尾斜杠写法）同样硬拒绝（ErrMountSourceNotAllowed），
+  子目录粒度条目（/run/user/1000、/run/myapp）仍按白名单放行。
+- 回归钉：sandbox/issue389_test.go（旧实现 FAIL，新实现 PASS）。
+
 ## [v0.34.13] — 2026-12-30
 
 ### 修复(permgate)：补齐第四批非 shell 载体与命令承载环境变量 denial 缺口
