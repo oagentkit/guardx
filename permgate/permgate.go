@@ -933,9 +933,12 @@ func faceMatch(face subjectFace, views []ruleView, pol Behavior) bool {
 		//   - 解释器内联代码/元命令/解释器 stdin 脚本（#370/#377/#378/#380）；
 		//   - shell 函数定义+调用同串（#375：调用实参对定义体不可核对）；
 		//   - git 以参数/环境携带命令（#379：alias ! / core.editor / GIT_EDITOR）。
+		// 第四批载体（#385）：man/less/vim/ex/ed/make 的命令承载旗值与
+		// BASH_ENV/ENV、命令承载环境赋值值匹配（PAGER/LESSOPEN/LESSCLOSE…）。
 		if isUnverifiableBareShell(seg) || hasCommandSubstitution(seg) || hasSelfDispatch(seg) ||
 			isInterpreterSelfDispatch(seg) || isInterpreterStdinScript(seg) ||
-			isShellFuncDef(seg) || isGitCommandDispatch(seg) {
+			isShellFuncDef(seg) || isGitCommandDispatch(seg) ||
+			isToolArgCarriedCommand(views, seg, pol) || envAssignmentsCommandHit(views, seg, pol) {
 			return true
 		}
 		if matchSegmentCandidates(views, segmentCandidates(seg, pol)) {
@@ -1688,6 +1691,251 @@ func isGitCommandDispatch(seg string) bool {
 		case gitShellConfigKeys[lowerKey]:
 			return true
 		}
+	}
+	return false
+}
+
+// shellScriptEnvVars 非交互 shell 启动即 source 的启动脚本变量（guardx#385）：
+// 值是一个脚本文件路径，内容在段面不可见——与 bash <file> 同口径按不可核对
+// 处理（deny/ask 侧视同命中）。
+var shellScriptEnvVars = setOf("BASH_ENV", "ENV")
+
+// envAssignmentKeyValue 解析 KEY=VAL 环境赋值 token，返回键与去引号后的值。
+func envAssignmentKeyValue(tok string) (string, string, bool) {
+	if !strings.Contains(tok, "=") || !isEnvAssign(tok) {
+		return "", "", false
+	}
+	key, raw, _ := strings.Cut(tok, "=")
+	return key, strings.TrimSpace(shellWordValue(raw)), true
+}
+
+// envAssignmentsCommandHit 报告段内核之前的环境赋值是否携带命令或启动脚本
+// （guardx#385）：
+//   - BASH_ENV / ENV 非空：非交互 shell 启动时 source 的脚本文件，与
+//     bash <file> 同口径不可核对；
+//   - 任意 KEY=VAL 的值（去引号后）含命令文本：按 token 边界逐后缀核对规则
+//     视图，任一命中即命中（PAGER='rm -rf /tmp/x' man ls、LESSOPEN='|rm …'
+//     less …、LESSCLOSE=… 一次收口）。值匹配宁可误拦（值里带命令文本本身
+//     即命令承载面）；不含规则命令文本的值（PAGER=cat）不触发。
+func envAssignmentsCommandHit(views []ruleView, seg string, pol Behavior) bool {
+	_, idx, toks, ok := shellCoreName(seg)
+	if !ok {
+		return false
+	}
+	for j := 0; j < idx; j++ {
+		key, val, ok := envAssignmentKeyValue(seg[toks[j].start:toks[j].end])
+		if !ok || val == "" {
+			continue
+		}
+		if shellScriptEnvVars[key] {
+			return true
+		}
+		if matchValueCommand(views, val, pol) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchValueCommand 报告去引号后的环境/旗值是否含命中规则视图的命令文本：
+// 按词法 token 切分，每个 token 起点剥去前导 shell 边界符（| ; & ! ( ) < >
+// 引号反引号）后取后缀，逐候选核对规则（与 matchCarriedCommand 的后缀扫同
+// 纪律）。'|rm -rf /tmp/x %s' 的 rm 起点由此可见。
+func matchValueCommand(views []ruleView, val string, pol Behavior) bool {
+	for _, tok := range lexSegTokens(val) {
+		start := tok.start
+		for start < tok.end && isValueBoundaryByte(val[start]) {
+			start++
+		}
+		if start >= tok.end {
+			continue
+		}
+		suffix := strings.TrimSpace(val[start:])
+		if suffix == "" {
+			continue
+		}
+		if matchSegmentCandidates(views, segmentCandidates(suffix, pol)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isValueBoundaryByte 命令文本值里的边界字符（空白由 lexSegTokens 处理，这里
+// 覆盖 shell 元字符与引号——值内嵌脚本/命令串的起点）。
+func isValueBoundaryByte(c byte) bool {
+	switch c {
+	case ' ', '\t', ';', '|', '&', '!', '(', ')', '<', '>', '\'', '"', '`':
+		return true
+	}
+	return false
+}
+
+// isToolArgCarriedCommand 报告段是否为「参数/环境值即命令」的第四批逃逸载体
+// （guardx#385，deny/ask 侧 fail-closed；allow 侧不走此路径）：
+//   - man：-P/--pager 旗值即分页器命令（值匹配规则视图）；
+//   - less：LESSOPEN 以 | 开头（shell 预处理器）、LESSCLOSE 非空（退出时 shell
+//     执行）——与 man 的环境值 PAGER/MANPAGER 由 envAssignmentsCommandHit 覆盖；
+//   - vi/vim/ex/view：-c/--cmd 值以 ! 开头（ex 的 shell 逃逸）；-S 脚本文件
+//     不可见证；ex 模式（ex 内核或 -e/-es/-s 旗簇）没有显式 -c/--cmd 启动
+//     命令（或启动命令非立即退出）时 stdin 即 ex 命令流 → 不可核对；
+//   - ed：stdin 即 ex 命令流 → 不可核对；
+//   - make：-f - / -f /dev/stdin（makefile 来自 stdin）与 --eval 求值即脚本。
+func isToolArgCarriedCommand(views []ruleView, seg string, pol Behavior) bool {
+	name, idx, toks, ok := shellCoreName(seg)
+	if !ok {
+		return false
+	}
+	word := func(k int) string {
+		return shellWordValue(strings.TrimSpace(seg[toks[k].start:toks[k].end]))
+	}
+	switch name {
+	case "man":
+		for j := idx + 1; j < len(toks); j++ {
+			w := word(j)
+			switch {
+			case w == "-P" || w == "--pager":
+				if j+1 < len(toks) && matchValueCommand(views, word(j+1), pol) {
+					return true
+				}
+			case strings.HasPrefix(w, "--pager="):
+				if matchValueCommand(views, strings.TrimPrefix(w, "--pager="), pol) {
+					return true
+				}
+			case strings.HasPrefix(w, "-P") && len(w) > 2:
+				if matchValueCommand(views, w[2:], pol) {
+					return true
+				}
+			}
+		}
+	case "less":
+		for j := 0; j < idx; j++ {
+			key, val, ok := envAssignmentKeyValue(seg[toks[j].start:toks[j].end])
+			if !ok || val == "" {
+				continue
+			}
+			if key == "LESSOPEN" && strings.HasPrefix(strings.TrimSpace(val), "|") {
+				return true
+			}
+			if key == "LESSCLOSE" {
+				return true
+			}
+		}
+	case "ed":
+		return true
+	case "vi", "vim", "ex", "view":
+		return vimExCarrier(seg, name, idx, toks, word)
+	case "make":
+		for j := idx + 1; j < len(toks); j++ {
+			w := word(j)
+			switch {
+			case w == "-f" || w == "--file" || w == "--makefile":
+				if j+1 < len(toks) && isMakeStdinFile(word(j+1)) {
+					return true
+				}
+			case strings.HasPrefix(w, "--file="):
+				if isMakeStdinFile(strings.TrimPrefix(w, "--file=")) {
+					return true
+				}
+			case strings.HasPrefix(w, "--makefile="):
+				if isMakeStdinFile(strings.TrimPrefix(w, "--makefile=")) {
+					return true
+				}
+			case w == "--eval" || strings.HasPrefix(w, "--eval="):
+				return true
+			case strings.HasPrefix(w, "-f") && len(w) > 2:
+				if isMakeStdinFile(w[2:]) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isMakeStdinFile 报告 make 的 -f 值是否指向 stdin（makefile 内容来自管道/重定向）。
+func isMakeStdinFile(v string) bool {
+	trimmed := strings.TrimSpace(v)
+	return trimmed == "-" || trimmed == "/dev/stdin" || trimmed == "/dev/fd/0"
+}
+
+// vimExCarrier 判定 vi/vim/ex/view 段的 ex 命令/脚本承载面（guardx#385）。
+func vimExCarrier(seg, name string, idx int, toks []segTok, word func(int) string) bool {
+	exMode := name == "ex"
+	hasStartupCmd := false
+	allQuit := true
+	for j := idx + 1; j < len(toks); j++ {
+		w := word(j)
+		switch {
+		case w == "-c" || w == "--cmd":
+			hasStartupCmd = true
+			if j+1 < len(toks) {
+				j++
+				val := strings.TrimSpace(word(j))
+				if strings.HasPrefix(val, "!") {
+					return true
+				}
+				if !isVimQuitCommand(val) {
+					allQuit = false
+				}
+			}
+		case w == "-S":
+			return true // -S 脚本文件内容不可见证
+		case strings.HasPrefix(w, "--cmd="):
+			hasStartupCmd = true
+			val := strings.TrimSpace(strings.TrimPrefix(w, "--cmd="))
+			if strings.HasPrefix(val, "!") {
+				return true
+			}
+			if !isVimQuitCommand(val) {
+				allQuit = false
+			}
+		case strings.HasPrefix(w, "-c") && len(w) > 2 && !strings.HasPrefix(w, "--"):
+			hasStartupCmd = true
+			val := strings.TrimSpace(w[2:])
+			if strings.HasPrefix(val, "!") {
+				return true
+			}
+			if !isVimQuitCommand(val) {
+				allQuit = false
+			}
+		case strings.HasPrefix(w, "-S") && len(w) > 2 && !strings.HasPrefix(w, "--"):
+			return true
+		case isVimExFlagToken(w):
+			exMode = true
+		}
+	}
+	return exMode && (!hasStartupCmd || !allQuit)
+}
+
+// isVimExFlagToken 报告 token 是否为 vim 短旗簇中的 ex/script 模式开关
+// （-e / -es / -s / -E）。只看纯字母短旗簇，避免把负值/长旗误当旗。
+func isVimExFlagToken(w string) bool {
+	if !strings.HasPrefix(w, "-") || strings.HasPrefix(w, "--") || len(w) < 2 {
+		return false
+	}
+	body := w[1:]
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return strings.ContainsAny(body, "esE")
+}
+
+// isVimQuitCommand 报告 vim/ex 启动命令是否立即退出（qa!/q!/wq 等）：显式
+// 退出后 stdin 的 ex 命令流不会被执行，用于把 vim -es -c 'qa!' 与真正的
+// stdin ex 脚本形态区分开。
+func isVimQuitCommand(s string) bool {
+	t := strings.TrimSpace(s)
+	for strings.HasPrefix(t, ":") {
+		t = strings.TrimSpace(t[1:])
+	}
+	switch t {
+	case "q", "q!", "quit", "quit!", "qa", "qa!", "qall", "qall!",
+		"wq", "wq!", "wqall", "wqall!", "x", "xit", "exit", "cq":
+		return true
 	}
 	return false
 }
