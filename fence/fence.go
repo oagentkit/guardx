@@ -58,8 +58,10 @@ func sanitizeTitle(title string) string {
 	if strings.Contains(title, "\n") {
 		title = strings.ReplaceAll(title, "\n", " ")
 	}
-	// U+2028/U+2029（行/段分隔符）与 #184 同口径折叠：部分渲染器把它们当行界，
-	// 不折叠则围栏头在该侧解体、title 内攻击者文本被抬出数据区（guardx#288）。
+	// U+0085(NEL) / U+2028/U+2029（行/段分隔符）与 #184 同口径折叠：部分渲染器/模型侧
+	// 把它们当行界，不折叠则围栏头在该侧解体、title 内攻击者文本被抬出数据区
+	// （guardx#288；NEL 补于 guardx#409）。
+	title = strings.ReplaceAll(title, "\u0085", " ")
 	title = strings.ReplaceAll(title, "\u2028", " ")
 	title = strings.ReplaceAll(title, "\u2029", " ")
 	title = strings.ReplaceAll(title, fenceMark, "【 数据区")
