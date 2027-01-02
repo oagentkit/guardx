@@ -17,6 +17,9 @@ func EscapeUntrusted(s string) string {
 	// 形态与其同级，一并归一成 \n）
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
+	// guardx#409：U+0085(NEL) 与同矩阵行边界口径（textx#75/#187、promptx#196）同源——
+	// 模型侧把 NEL 当行界，漏归一则行首结构标记中和被绕过。
+	s = strings.ReplaceAll(s, "\u0085", "\n")
 	s = strings.ReplaceAll(s, "\u2028", "\n")
 	s = strings.ReplaceAll(s, "\u2029", "\n")
 
