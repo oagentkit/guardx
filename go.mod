@@ -2,6 +2,6 @@ module github.com/oagentkit/guardx
 
 go 1.26.0
 
-require github.com/oekit/pkg v0.95.0
+require github.com/oekit/pkg v0.95.1
 
 require github.com/oekit/concurrency v0.55.9
